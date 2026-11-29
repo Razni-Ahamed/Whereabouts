@@ -4,6 +4,12 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- **The app's window no longer contacts Microsoft.** The Microsoft Edge WebView2 runtime that draws the window checked for its own component updates at `edge.microsoft.com` (about 9 KB an hour, listed as Whereabouts' own traffic). Its component updates and background networking are now switched off; the window still works offline as before.
+- **Apps screen:** "What is normal for this app" no longer blanks and reloads on every live refresh, which made the page jump.
+- **Overview:** the top bar and the totals bar use a denser glass, so the turning globe behind them no longer shimmers through.
+
 ## [0.4.0] - 2026-11-28
 
 *Detect.* Whereabouts now warns at once about a program posing as one you already use, and the lab's release bar was met again (held-out run, **lab numbers on datacenter runners, not real-world rates**; see [design spec §6.2](docs/design-spec.md)): 0.188 false alarms per simulated user-week (limit 1.0), and fitting alerts for random-looking domains 69 %, swapped programs 100 % and hidden uploads 75 %. Details in the [release notes](docs/releases/v0.4.0.md).

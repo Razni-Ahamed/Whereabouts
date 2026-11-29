@@ -22,7 +22,8 @@
         "minWidth": 1120,
         "minHeight": 720,
         "center": true,
-        "backgroundColor": "#07130d"
+        "backgroundColor": "#07130d",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-component-update --disable-background-networking"
       }
     ],
     "security": {
