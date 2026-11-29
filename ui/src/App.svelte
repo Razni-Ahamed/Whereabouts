@@ -67,7 +67,7 @@
 {/if}
 
 <div class="shell">
-  <nav class="glass topbar">
+  <nav class="glass dense topbar">
     <div class="brand">
       <Logo />
       <div>

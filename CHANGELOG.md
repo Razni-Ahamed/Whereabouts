@@ -8,7 +8,7 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 - **The app's window no longer contacts Microsoft.** The Microsoft Edge WebView2 runtime that draws the window checked for its own component updates at `edge.microsoft.com` (about 9 KB an hour, listed as Whereabouts' own traffic). Its component updates and background networking are now switched off; the window still works offline as before.
 - **Apps screen:** "What is normal for this app" no longer blanks and reloads on every live refresh, which made the page jump.
-- **A lighter, steadier background.** The turning globe is gone: it cost a fifth to nearly half of one processor core while the window was open, and it shimmered through the glass bars. Faint characters now drift down behind the glass instead, one row every half second, drawn once and moved by the graphics compositor. Windows' "Animation effects" setting and a minimised window still stop it.
+- **A lighter, steadier background.** The turning globe is gone; the field of characters behind it stays, and still stirs under the mouse and sends a wave where you click. At rest it now redraws four times a second instead of ten, and only the characters that changed, so it costs well under a tenth of one processor core even maximised (the globe took a fifth to nearly half). The top bar and the totals bar use a denser glass, so the changing characters no longer shimmer through them.
 
 ## [0.4.0] - 2026-11-28
 

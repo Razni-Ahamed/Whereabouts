@@ -175,7 +175,7 @@
     </ul>
   </section>
 
-  <section class="glass band">
+  <section class="glass dense band">
     <div><AppWindow size={22} strokeWidth={1.4} /><span><b class="num">{store.apps.length}</b>apps online</span></div>
     <div><MapPin size={22} strokeWidth={1.4} /><span><b class="num">{destinations}</b>destinations</span></div>
     <div><Globe size={22} strokeWidth={1.4} /><span><b class="num">{countryCount}</b>countries</span></div>
