@@ -4,6 +4,10 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-29
+
+Fixes from using 0.4.0 on a real PC. Details in the [release notes](docs/releases/v0.4.1.md).
+
 ### Fixed
 
 - **The app's window no longer contacts Microsoft.** The Microsoft Edge WebView2 runtime that draws the window checked for its own component updates at `edge.microsoft.com` (about 9 KB an hour, listed as Whereabouts' own traffic). Its component updates and background networking are now switched off; the window still works offline as before.
@@ -174,7 +178,8 @@ First release: a developer preview for Windows 10 (22H2) and 11, 64-bit.
 - `core`: connection metadata model, robust statistics (median, MAD, robust z-score) and domain entropy.
 - CI on Windows: formatting, Clippy, tests, and licence/advisory checks with `cargo-deny`.
 
-[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.2.0...v0.2.1
