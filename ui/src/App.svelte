@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { CircleAlert, CircleCheck, FlaskConical, ShieldOff, X } from '@lucide/svelte';
-  import GlobeBackdrop from './lib/components/GlobeBackdrop.svelte';
+  import Backdrop from './lib/components/Backdrop.svelte';
   import FirstRun from './lib/components/FirstRun.svelte';
   import ListsQuestion from './lib/components/ListsQuestion.svelte';
   import HistoryQuestion from './lib/components/HistoryQuestion.svelte';
@@ -56,7 +56,7 @@
   };
 </script>
 
-<GlobeBackdrop flows={store.problem ? [] : (store.live?.flows ?? [])} uptime={store.live?.status.uptime_secs ?? 0} />
+<Backdrop />
 
 {#if store.settings && !store.settings.first_run_done}
   <FirstRun settings={store.settings} />
@@ -67,7 +67,7 @@
 {/if}
 
 <div class="shell">
-  <nav class="glass dense topbar">
+  <nav class="glass topbar">
     <div class="brand">
       <Logo />
       <div>
