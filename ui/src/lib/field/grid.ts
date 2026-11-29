@@ -1,4 +1,4 @@
-// Small helpers for the globe's character grid, kept apart so Node can test them.
+// A helper for the background's character grid, kept apart so Node can test it.
 
 /**
  * A grid of `cols × rows` cells (row by row) resized to `newCols × newRows`:
@@ -20,13 +20,4 @@ export function regrid<A extends Float32Array | Uint8Array>(
     }
   }
   return out;
-}
-
-/** Whether two "country → tracker" maps say the same thing. */
-export function sameCountries(a: Map<string, boolean>, b: Map<string, boolean>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [code, warn] of a) {
-    if (b.get(code) !== warn) return false;
-  }
-  return true;
 }

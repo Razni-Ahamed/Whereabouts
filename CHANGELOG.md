@@ -4,6 +4,16 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-29
+
+Fixes from using 0.4.0 on a real PC. Details in the [release notes](docs/releases/v0.4.1.md).
+
+### Fixed
+
+- **The app's window no longer contacts Microsoft.** The Microsoft Edge WebView2 runtime that draws the window checked for its own component updates at `edge.microsoft.com` (about 9 KB an hour, listed as Whereabouts' own traffic). Its component updates and background networking are now switched off; the window still works offline as before.
+- **Apps screen:** "What is normal for this app" no longer blanks and reloads on every live refresh, which made the page jump.
+- **A lighter, steadier background.** The turning globe is gone; the field of characters behind it stays, and still stirs under the mouse and sends a wave where you click. At rest it now redraws four times a second instead of ten, and only the characters that changed, so it costs well under a tenth of one processor core even maximised (the globe took a fifth to nearly half). The top bar and the totals bar use a denser glass, so the changing characters no longer shimmer through them.
+
 ## [0.4.0] - 2026-11-28
 
 *Detect.* Whereabouts now warns at once about a program posing as one you already use, and the lab's release bar was met again (held-out run, **lab numbers on datacenter runners, not real-world rates**; see [design spec §6.2](docs/design-spec.md)): 0.188 false alarms per simulated user-week (limit 1.0), and fitting alerts for random-looking domains 69 %, swapped programs 100 % and hidden uploads 75 %. Details in the [release notes](docs/releases/v0.4.0.md).
@@ -168,7 +178,8 @@ First release: a developer preview for Windows 10 (22H2) and 11, 64-bit.
 - `core`: connection metadata model, robust statistics (median, MAD, robust z-score) and domain entropy.
 - CI on Windows: formatting, Clippy, tests, and licence/advisory checks with `cargo-deny`.
 
-[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.2.0...v0.2.1

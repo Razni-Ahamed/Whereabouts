@@ -122,7 +122,7 @@
       {/if}
 
       {#if current.path}
-        {#key current.path}
+        {#key current.key}
           <ProfilePanel path={current.path} app={appLabel(current.app)} />
         {/key}
       {/if}

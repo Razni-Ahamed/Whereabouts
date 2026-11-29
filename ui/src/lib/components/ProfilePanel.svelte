@@ -2,6 +2,7 @@
   // What Whereabouts learned is usual for one app: where it connects, how
   // much it sends, when it is active. The user can reset it or say the app
   // goes anywhere (a browser).
+  import { untrack } from 'svelte';
   import { RotateCcw } from '@lucide/svelte';
   import Toggle from './Toggle.svelte';
   import { profile as loadProfile, resetProfile, setGoesAnywhere } from '../api';
@@ -22,12 +23,17 @@
   let busy = $state(false);
   let showAll = $state<Record<Section, boolean>>({ sites: false, companies: false, countries: false });
 
+  // The program this panel is for. The parent hands `path` over from the live
+  // list, which is rebuilt on every refresh: depending on `id` instead (equal
+  // strings don't count as a change) keeps a refresh from reloading the panel.
+  const id = $derived(path.toLowerCase());
+
   /** Reads the profile; an answer that arrives after another app was picked is ignored. */
   async function load() {
-    const wanted = path;
+    const wanted = id;
     failure = null;
-    const result = await loadProfile(wanted);
-    if (wanted !== path) return;
+    const result = await loadProfile(path);
+    if (wanted !== id) return;
     if (result.ok) {
       view = result.value;
     } else {
@@ -39,11 +45,13 @@
 
   // Load again whenever another app is picked.
   $effect(() => {
-    void path;
-    view = null;
-    loaded = false;
-    showAll = { sites: false, companies: false, countries: false };
-    void load();
+    void id;
+    untrack(() => {
+      view = null;
+      loaded = false;
+      showAll = { sites: false, companies: false, countries: false };
+      void load();
+    });
   });
 
   const date = (secs: number) =>
