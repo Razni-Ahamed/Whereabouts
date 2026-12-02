@@ -272,6 +272,11 @@ fn print_rules(rules: &[RuleView], paused: bool) {
                 for_app(app),
             ),
             RuleSpec::Address { ip, app } => ("address", ip.to_string(), for_app(app)),
+            RuleSpec::Service { name } => (
+                "service",
+                display_safe(rule.label.as_deref().unwrap_or(name)),
+                String::from("every app"),
+            ),
         };
         println!(
             "{:>5}  {kind:<8} {:<40} {app}",

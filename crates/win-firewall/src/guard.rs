@@ -124,7 +124,12 @@ pub fn check_service(key: &str) -> Result<(), Refusal> {
 /// people should know first.
 pub fn service_warning(key: &str) -> Option<&'static str> {
     match key.to_lowercase().as_str() {
-        "wuauserv" | "usosvc" | "waasmedicsvc" | "bits" | "dosvc" => Some(
+        // Measured on 2026-12-02 (tests/live_service.rs).
+        "bits" => Some(
+            "BITS downloads on behalf of programs and people, and those downloads still get \
+             through. Windows may stop getting security updates.",
+        ),
+        "wuauserv" | "usosvc" | "waasmedicsvc" | "dosvc" => Some(
             "Windows may stop getting security updates. These services hand work to each \
              other, so some updates may still get through.",
         ),
@@ -258,6 +263,9 @@ mod tests {
         warned(&["W32Time"], "clock may drift");
         warned(&["wlidsvc", "TokenBroker", "LicenseManager"], "sign-in");
         warned(&["TermService"], "Remote Desktop");
+        // Measured: a blocked BITS still downloads for the user who asked.
+        warned(&["BITS"], "still get through");
+        assert_ne!(service_warning("BITS"), service_warning("wuauserv"));
         assert_eq!(service_warning("DiagTrack"), None);
     }
 

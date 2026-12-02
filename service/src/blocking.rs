@@ -20,8 +20,10 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::service_rules::{self, ServiceSource};
 use whereabouts_core::text::display_safe;
 use whereabouts_ipc::{MAX_RULE_PATH, MAX_RULES, Response, RuleSpec, RuleView};
 use whereabouts_store::{RuleTarget, Store, StoredRule};
@@ -51,7 +53,7 @@ const MAX_SHARED: usize = 4096;
 /// program paths must exist and are normalised, domains are cleaned, and
 /// what Whereabouts never blocks (core Windows programs, DNS servers, the
 /// local network...) is refused before anything is saved.
-pub fn checked_target(spec: RuleSpec) -> Result<RuleTarget, String> {
+pub fn checked_target(spec: RuleSpec, services: &dyn ServiceSource) -> Result<RuleTarget, String> {
     let program = |path: &str| -> Result<String, String> {
         if path.chars().count() > MAX_RULE_PATH {
             return Err(format!(
@@ -95,6 +97,13 @@ pub fn checked_target(spec: RuleSpec) -> Result<RuleTarget, String> {
             .map_err(|refusal| format!("not blocked: {refusal}"))?;
             Ok(RuleTarget::Address { ip, app })
         }
+        RuleSpec::Service { name } => {
+            service_rules::plan(&name, services)
+                .map_err(|refusal| format!("not blocked: {refusal}"))?;
+            Ok(RuleTarget::Service {
+                name: name.to_lowercase(),
+            })
+        }
     }
 }
 
@@ -112,9 +121,12 @@ fn view(state: &RuleState) -> RuleView {
                 ip: *ip,
                 app: app.clone(),
             },
+            RuleTarget::Service { name } => RuleSpec::Service { name: name.clone() },
         },
         created_secs: unix_secs(state.rule.created),
         blocked_addresses: u64::try_from(state.learned).unwrap_or(u64::MAX),
+        label: state.label.clone(),
+        lifted: state.lifted.clone(),
     }
 }
 
@@ -137,7 +149,11 @@ pub struct Blocking<F: Firewalls> {
     pins: HashMap<String, String>,
     /// When copies of blocked programs were blocked lately (for the limit).
     auto_added: Vec<SystemTime>,
+    services: Services,
 }
+
+/// Where Windows services are looked up.
+type Services = Arc<dyn ServiceSource + Send + Sync>;
 
 /// Saved setting holding an app rule's pinned SHA-256, followed by the
 /// lower-case program path.
@@ -175,6 +191,7 @@ impl<F: Firewalls> Blocking<F> {
             open,
             pins: HashMap::new(),
             auto_added: Vec::new(),
+            services: Arc::new(service_rules::Windows),
         };
         if let Some(store) = store {
             match store.rules() {
@@ -195,7 +212,8 @@ impl<F: Firewalls> Blocking<F> {
         if self.blocker.is_none() {
             let firewall =
                 (self.open)().map_err(|e| format!("could not open the firewall: {e}"))?;
-            let (blocker, warnings) = Blocker::start(firewall, store, now)?;
+            let (blocker, warnings) =
+                Blocker::start_with(firewall, Arc::clone(&self.services), store, now)?;
             for warning in warnings {
                 report!("warning: blocking: {warning}");
             }
@@ -448,6 +466,7 @@ impl<F: Firewalls> Blocking<F> {
                 "blocking rules need the saved data, which is not available",
             ));
         };
+        let services = Arc::clone(&self.services);
         let listed = |blocker: Option<&Blocker<F>>, store: &Store| -> Response {
             match blocker {
                 Some(blocker) => Response::Rules {
@@ -460,7 +479,14 @@ impl<F: Firewalls> Blocking<F> {
                     (Ok(rules), Ok(paused)) => Response::Rules {
                         rules: rules
                             .into_iter()
-                            .map(|rule| view(&RuleState { rule, learned: 0 }))
+                            .map(|rule| {
+                                view(&RuleState {
+                                    label: rule_label(&rule, &*services),
+                                    rule,
+                                    learned: 0,
+                                    lifted: None,
+                                })
+                            })
                             .collect(),
                         paused: paused.as_deref() == Some("true"),
                     },
@@ -473,7 +499,7 @@ impl<F: Firewalls> Blocking<F> {
         match command {
             RuleCommand::List => listed(self.blocker.as_ref(), store),
             RuleCommand::Add(spec) => {
-                let target = match checked_target(spec) {
+                let target = match checked_target(spec, &*self.services) {
                     Ok(target) => target,
                     Err(message) => return error(message),
                 };
@@ -547,6 +573,7 @@ impl<F: Firewalls> Blocking<F> {
 /// in tests).
 pub trait Firewalls {
     fn block(&mut self, block: &Block) -> Result<(), BlockError>;
+    fn block_service(&mut self, key: &str, sid: &str) -> Result<(), BlockError>;
     fn unblock(&mut self, block: &Block) -> io::Result<bool>;
     fn current(&self) -> io::Result<Vec<Block>>;
     fn remove_all(&mut self) -> io::Result<usize>;
@@ -555,6 +582,9 @@ pub trait Firewalls {
 impl Firewalls for Firewall {
     fn block(&mut self, block: &Block) -> Result<(), BlockError> {
         Firewall::block(self, block)
+    }
+    fn block_service(&mut self, key: &str, sid: &str) -> Result<(), BlockError> {
+        Firewall::block_service(self, key, sid)
     }
     fn unblock(&mut self, block: &Block) -> io::Result<bool> {
         Firewall::unblock(self, block)
@@ -589,11 +619,24 @@ pub struct RuleState {
     pub rule: StoredRule,
     /// Addresses currently blocked for a domain rule.
     pub learned: usize,
+    /// A service rule's name for people.
+    pub label: Option<String>,
+    /// Why the rule's block is lifted for now.
+    pub lifted: Option<String>,
+}
+
+/// A service rule's name for people; `None` for other rules.
+fn rule_label(rule: &StoredRule, services: &dyn ServiceSource) -> Option<String> {
+    match &rule.target {
+        RuleTarget::Service { name } => Some(service_rules::label(name, services)),
+        _ => None,
+    }
 }
 
 /// The engine's blocking rules.
 pub struct Blocker<F: Firewalls> {
     firewall: F,
+    services: Services,
     rules: Vec<StoredRule>,
     paused: bool,
     learned: Vec<Learned>,
@@ -667,9 +710,20 @@ fn covers(domain: &str, name: &str) -> bool {
 }
 
 impl<F: Firewalls> Blocker<F> {
-    /// Loads the saved rules and makes the firewall match them.
+    /// [`Blocker::start_with`] this computer's services.
+    #[cfg(test)]
     pub fn start(
         firewall: F,
+        store: &Store,
+        now: SystemTime,
+    ) -> Result<(Self, Vec<String>), String> {
+        Self::start_with(firewall, Arc::new(service_rules::Windows), store, now)
+    }
+
+    /// Loads the saved rules and makes the firewall match them.
+    pub fn start_with(
+        firewall: F,
+        services: Services,
         store: &Store,
         now: SystemTime,
     ) -> Result<(Self, Vec<String>), String> {
@@ -681,6 +735,7 @@ impl<F: Firewalls> Blocker<F> {
             == Some("true");
         let mut blocker = Self {
             firewall,
+            services,
             rules,
             paused,
             learned: Vec::new(),
@@ -728,8 +783,10 @@ impl<F: Firewalls> Blocker<F> {
         let wanted: Vec<Block> = if self.paused {
             Vec::new()
         } else {
+            let services = self.service_blocks(&current, &mut warnings);
             self.static_blocks(&mut warnings)
                 .into_iter()
+                .chain(services)
                 .chain(self.learned.iter().map(Learned::block))
                 .collect()
         };
@@ -748,11 +805,70 @@ impl<F: Firewalls> Blocker<F> {
             // and listing finds them by their outgoing ones.
             let missing =
                 matches!(block, Block::App { .. }) || !current.iter().any(|c| same_rule(c, block));
-            if missing && let Err(error) = self.firewall.block(block) {
+            if !missing {
+                continue;
+            }
+            let result = match block {
+                Block::Service { key } => self.block_service(key),
+                _ => self.firewall.block(block).map_err(|e| e.to_string()),
+            };
+            if let Err(error) = result {
                 warnings.push(format!("could not block {}: {error}", block.describe()));
             }
         }
         warnings
+    }
+
+    /// Adds the block of one Windows service.
+    fn block_service(&mut self, key: &str) -> Result<(), String> {
+        let sid = self
+            .services
+            .sid(key)
+            .map_err(|e| format!("Windows gave no ID for this service: {e}"))?;
+        self.firewall
+            .block_service(key, &sid)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The service blocks the rules ask for. If Windows' list of services
+    /// can't be read, only those already in `current`: whether a new one
+    /// would be safe is not known.
+    fn service_blocks(&self, current: &[Block], warnings: &mut Vec<String>) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        for rule in &self.rules {
+            let RuleTarget::Service { name } = &rule.target else {
+                continue;
+            };
+            for key in service_rules::members(name) {
+                let block = Block::service(&key);
+                if blocks.contains(&block) {
+                    continue;
+                }
+                if let Err(refusal) = check_guard(&block) {
+                    warnings.push(format!("rule {} skipped: {refusal}", rule.id));
+                    continue;
+                }
+                match self.services.config(&key) {
+                    Ok(Some(config)) if config.in_svchost && config.has_sid => blocks.push(block),
+                    // One of a set's services may not be on this computer.
+                    Ok(None) if name == service_rules::UPDATE_RULE => {}
+                    Ok(_) => warnings.push(format!(
+                        "rule {} skipped: the service {key} can't be blocked on this computer",
+                        rule.id
+                    )),
+                    Err(error) => warnings.push(format!("rule {}: {key}: {error}", rule.id)),
+                }
+            }
+        }
+        if !blocks.is_empty()
+            && let Err(error) = self.services.running()
+        {
+            warnings.push(format!(
+                "could not read Windows' list of services, so no service blocks were added: {error}"
+            ));
+            blocks.retain(|block| current.contains(block));
+        }
+        blocks
     }
 
     /// The firewall blocks for app and address rules.
@@ -764,7 +880,7 @@ impl<F: Firewalls> Blocker<F> {
                 RuleTarget::Address { ip, app } => {
                     Block::address(*ip, app.as_deref().map(Path::new))
                 }
-                RuleTarget::Domain { .. } => continue,
+                RuleTarget::Domain { .. } | RuleTarget::Service { .. } => continue,
             };
             match block {
                 Ok(block) => blocks.push(block),
@@ -1005,12 +1121,27 @@ impl<F: Firewalls> Blocker<F> {
                 via: None,
                 learned: 0,
             }),
-            RuleTarget::Domain { .. } => None,
+            RuleTarget::Domain { .. } | RuleTarget::Service { .. } => None,
         };
         if let Some(block) = &block
             && !self.paused
         {
             self.firewall.block(block).map_err(|e| e.to_string())?;
+        }
+        if let RuleTarget::Service { name } = &target {
+            // Checked again right before blocking: what shares a process
+            // may have changed.
+            let plan = service_rules::plan(name, &*self.services)?;
+            let blocked = if self.paused {
+                Ok(())
+            } else {
+                plan.keys.iter().try_for_each(|key| self.block_service(key))
+            };
+            if let Err(error) = blocked {
+                // All or nothing: take back what this rule added.
+                let _ = self.reconcile(now);
+                return Err(error);
+            }
         }
         let id = match store.add_rule(&target, now) {
             Ok(id) => id,
@@ -1084,6 +1215,8 @@ impl<F: Firewalls> Blocker<F> {
             .map(|rule| RuleState {
                 rule: rule.clone(),
                 learned: self.learned.iter().filter(|l| l.rule == rule.id).count(),
+                label: rule_label(rule, &*self.services),
+                lifted: None,
             })
             .collect()
     }
@@ -1094,6 +1227,7 @@ impl<F: Firewalls> Blocker<F> {
 fn same_rule(a: &Block, b: &Block) -> bool {
     match (a, b) {
         (Block::App { path: x }, Block::App { path: y }) => same_path(x, y),
+        (Block::Service { key: x }, Block::Service { key: y }) => x == y,
         (
             Block::Address {
                 ip: ip1, app: app1, ..
@@ -1193,6 +1327,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         blocks: Vec<Block>,
+        /// Blocking this service fails.
+        fails: Option<&'static str>,
     }
 
     impl Firewalls for Fake {
@@ -1206,6 +1342,17 @@ mod tests {
             }
             if !self.blocks.iter().any(|b| same_rule(b, block)) {
                 self.blocks.push(block.clone());
+            }
+            Ok(())
+        }
+        fn block_service(&mut self, key: &str, sid: &str) -> Result<(), BlockError> {
+            assert!(sid.starts_with("S-1-5-80-"), "{sid}");
+            if self.fails == Some(key) {
+                return Err(BlockError::Io(io::Error::other("the firewall failed")));
+            }
+            let block = Block::service(key);
+            if !self.blocks.contains(&block) {
+                self.blocks.push(block);
             }
             Ok(())
         }
@@ -1272,6 +1419,230 @@ mod tests {
         assert!(covers("example.com", "ads.example.com"));
         assert!(!covers("example.com", "badexample.com"));
         assert!(!covers("ads.example.com", "example.com"));
+    }
+
+    use crate::service_rules::UPDATE_RULE;
+    use crate::service_rules::tests::Fake as Services;
+
+    fn service(name: &str) -> RuleTarget {
+        RuleTarget::Service {
+            name: name.to_owned(),
+        }
+    }
+
+    /// A blocker with these services.
+    fn with_services(fake: Fake, services: Services, store: &Store) -> Blocker<Fake> {
+        Blocker::start_with(fake, Arc::new(services), store, at(T0))
+            .unwrap()
+            .0
+    }
+
+    /// The services blocked now, by name.
+    fn blocked(blocker: &Blocker<Fake>) -> Vec<String> {
+        let mut keys: Vec<String> = blocker
+            .firewall
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Service { key } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    const ALL_FIVE: [&str; 5] = ["bits", "dosvc", "usosvc", "waasmedicsvc", "wuauserv"];
+
+    #[test]
+    fn a_refused_service_is_never_saved() {
+        let (mut store, dir) = store("service-refused");
+        let services = Services::updates().with("Dnscache", 10, "networkservice");
+        assert!(
+            checked_target(
+                RuleSpec::Service {
+                    name: String::from("Dnscache")
+                },
+                &services
+            )
+            .is_err()
+        );
+        assert_eq!(
+            checked_target(
+                RuleSpec::Service {
+                    name: String::from("BITS")
+                },
+                &services
+            ),
+            Ok(service("bits")),
+            "saved in one spelling"
+        );
+        // Also when the checks are passed by (the state changed meanwhile).
+        let mut blocker = with_services(Fake::default(), services, &store);
+        assert!(
+            blocker
+                .add(&mut store, service("dnscache"), at(T0))
+                .is_err()
+        );
+        assert!(store.rules().unwrap().is_empty());
+        assert!(blocker.firewall.blocks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_update_button_is_one_rule_with_five_blocks() {
+        let (mut store, dir) = store("service-update");
+        let mut blocker = with_services(Fake::default(), Services::updates(), &store);
+        let (id, already) = blocker
+            .add(&mut store, service(UPDATE_RULE), at(T0))
+            .unwrap();
+        assert!(!already);
+        assert_eq!(blocked(&blocker), ALL_FIVE);
+        assert_eq!(store.rules().unwrap().len(), 1);
+        let state = &blocker.states()[0];
+        assert_eq!(
+            state.label.as_deref(),
+            Some("Windows Update and its helpers")
+        );
+        assert_eq!(state.lifted, None);
+        assert!(
+            blocker
+                .add(&mut store, service(UPDATE_RULE), at(T0))
+                .unwrap()
+                .1
+        );
+        assert!(blocker.remove(&mut store, id, at(T0)).unwrap());
+        assert!(blocked(&blocker).is_empty());
+        assert!(store.rules().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_block_takes_back_the_rest() {
+        let (mut store, dir) = store("service-fails");
+        let fake = Fake {
+            fails: Some("waasmedicsvc"),
+            ..Fake::default()
+        };
+        let mut blocker = with_services(fake, Services::updates(), &store);
+        blocker.add(&mut store, service("bits"), at(T0)).unwrap();
+        assert!(
+            blocker
+                .add(&mut store, service(UPDATE_RULE), at(T0))
+                .is_err()
+        );
+        assert_eq!(blocked(&blocker), ["bits"], "its own rule keeps it");
+        assert_eq!(store.rules().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_one_of_two_overlapping_rules_keeps_the_block() {
+        for remove_button in [true, false] {
+            let (mut store, dir) = store(&format!("service-overlap-{remove_button}"));
+            let mut blocker = with_services(Fake::default(), Services::updates(), &store);
+            let (single, _) = blocker.add(&mut store, service("bits"), at(T0)).unwrap();
+            let (button, _) = blocker
+                .add(&mut store, service(UPDATE_RULE), at(T0))
+                .unwrap();
+            if remove_button {
+                assert!(blocker.remove(&mut store, button, at(T0)).unwrap());
+                assert_eq!(blocked(&blocker), ["bits"]);
+            } else {
+                assert!(blocker.remove(&mut store, single, at(T0)).unwrap());
+                assert_eq!(blocked(&blocker), ALL_FIVE);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn service_rules_are_applied_at_start_up() {
+        let (mut store, dir) = store("service-start");
+        store.add_rule(&service("bits"), at(T0)).unwrap();
+        let mut fake = Fake::default();
+        // Left by a rule that is gone.
+        fake.blocks.push(Block::service("dosvc"));
+        let blocker = with_services(fake, Services::updates(), &store);
+        assert_eq!(blocked(&blocker), ["bits"]);
+        assert_eq!(blocker.states()[0].label.as_deref(), Some("BITS name"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pausing_lifts_service_blocks_and_resuming_brings_them_back() {
+        let (mut store, dir) = store("service-pause");
+        let mut blocker = with_services(Fake::default(), Services::updates(), &store);
+        blocker
+            .add(&mut store, service(UPDATE_RULE), at(T0))
+            .unwrap();
+        blocker.set_paused(&mut store, true, at(T0)).unwrap();
+        assert!(blocked(&blocker).is_empty());
+        blocker.add(&mut store, service("bits"), at(T0)).unwrap();
+        assert!(
+            blocked(&blocker).is_empty(),
+            "nothing is blocked while paused"
+        );
+        blocker.set_paused(&mut store, false, at(T0)).unwrap();
+        assert_eq!(blocked(&blocker), ALL_FIVE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_service_does_not_stop_other_rules() {
+        let (mut store, dir) = store("service-missing");
+        store.add_rule(&service("gone"), at(T0)).unwrap();
+        store.add_rule(&service(UPDATE_RULE), at(T0)).unwrap();
+        let mut services = Services::updates();
+        services.remove("WaaSMedicSvc");
+        let (mut blocker, warnings) =
+            Blocker::start_with(Fake::default(), Arc::new(services), &store, at(T0)).unwrap();
+        assert_eq!(blocked(&blocker), ["bits", "dosvc", "usosvc", "wuauserv"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("gone"), "{warnings:?}");
+        let states = blocker.states();
+        assert_eq!(states[0].label.as_deref(), Some("gone"));
+        assert!(
+            blocker
+                .remove(&mut store, states[0].rule.id, at(T0))
+                .unwrap()
+        );
+        assert_eq!(store.rules().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_list_changes_no_service_blocks() {
+        let (mut store, dir) = store("service-unreadable");
+        store.add_rule(&service("bits"), at(T0)).unwrap();
+        store.add_rule(&service("dosvc"), at(T0)).unwrap();
+        let mut services = Services::updates();
+        services.unreadable = true;
+        let mut fake = Fake::default();
+        fake.blocks.push(Block::service("bits"));
+        // Nobody's rule: always taken away.
+        fake.blocks.push(Block::service("usosvc"));
+        let (blocker, warnings) =
+            Blocker::start_with(fake, Arc::new(services), &store, at(T0)).unwrap();
+        assert_eq!(blocked(&blocker), ["bits"], "kept, and none added");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("list of services"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_service_that_became_needed_is_not_blocked_at_start_up() {
+        // Saved by an older version with a shorter list.
+        let (mut store, dir) = store("service-now-needed");
+        store.add_rule(&service("dnscache"), at(T0)).unwrap();
+        let services = Services::updates().with("Dnscache", 10, "networkservice");
+        let mut fake = Fake::default();
+        fake.blocks.push(Block::service("dnscache"));
+        let (blocker, warnings) =
+            Blocker::start_with(fake, Arc::new(services), &store, at(T0)).unwrap();
+        assert!(blocked(&blocker).is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1803,6 +2174,7 @@ mod tests {
         let (restarted, _) = Blocker::start(
             Fake {
                 blocks: blocker.firewall.blocks.clone(),
+                fails: None,
             },
             &store,
             at(T0 + 2),

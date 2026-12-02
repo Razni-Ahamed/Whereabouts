@@ -61,7 +61,7 @@ Two ways of finding the name were also compared. Matching by process number was 
 | Update services (`wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `BITS`, `DoSvc`) | all have a security ID; some stop and start by themselves (`DoSvc` was stopped when checked) |
 | PCs with less than about 3.5 GB of memory | Windows puts services with the same `-k` group in one process: `wuauserv` with `iphlpsvc`, `RasMan` and others, `DoSvc` with the group `Dnscache` uses |
 
-Not yet tested: an actual block of a svchost service. **Part 2 starts with that test.** Microsoft's documentation shows filters that match a user or service security ID. It doesn't describe the svchost case directly.
+Tested on GitHub's machine on 2026-12-02 (`crates/win-firewall/tests/live_service.rs`): blocking Windows Time stopped its time sync three tries in a row, programs and name lookups stayed online, and it worked again after unblocking. Our "always allow svchost" rule did not undo the block, and still protects svchost from address blocks.
 
 ## 5. Part 1: names
 
@@ -142,7 +142,7 @@ Any other service gets the normal confirmation. Services without their own secur
 - `--block-service <key>` (also `@windows-update`); `--rules` lists them.
 
 **Known limits** (go in the release notes)
-- A service can act for a user (borrow their identity) while connecting. Then its own security ID may not match. Test what happens.
+- A service can act for a user (borrow their identity) while connecting. Then its own security ID doesn't match, and the block doesn't stop it. Measured on GitHub's machine on 2026-12-02: a blocked `BITS` still downloaded for the user who asked. The app says so before blocking BITS.
 - A service can hand its work to another service. The button covers the five we know of; we haven't tested how completely it stops updates, so the release notes must not say "stops all updates".
 - On PCs with little memory, some services, including Windows Update, may not be blockable.
 - Malware with administrator rights can add a service of its own or remove our blocks. Whereabouts can't stop that today either.

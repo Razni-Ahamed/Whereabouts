@@ -23,6 +23,32 @@ pub const UPDATE_RULE: &str = "@windows-update";
 /// The services that find, download and install updates.
 pub const UPDATE_SERVICES: [&str; 5] = ["wuauserv", "UsoSvc", "WaaSMedicSvc", "BITS", "DoSvc"];
 
+/// Most characters Windows allows in a service's key.
+const MAX_KEY: usize = 256;
+
+/// The services a rule's `name` stands for.
+pub fn members(name: &str) -> Vec<String> {
+    if name == UPDATE_RULE {
+        UPDATE_SERVICES
+            .iter()
+            .map(|key| key.to_lowercase())
+            .collect()
+    } else {
+        vec![name.to_lowercase()]
+    }
+}
+
+/// A rule's name for people.
+pub fn label(name: &str, source: &dyn ServiceSource) -> String {
+    if name == UPDATE_RULE {
+        return UPDATE_TITLE.to_owned();
+    }
+    let config = source.config(name).ok().flatten();
+    service_name(name, config.as_ref().map_or("", |c| c.display.as_str())).name
+}
+
+const UPDATE_TITLE: &str = "Windows Update and its helpers";
+
 const UPDATE_WARNING: &str = "BITS and Delivery Optimization also download for other programs, \
                               such as Microsoft Store apps. Those downloads may stop too.";
 
@@ -73,7 +99,7 @@ pub fn plan(name: &str, source: &dyn ServiceSource) -> Result<ServicePlan, Strin
         .running()
         .map_err(|e| format!("could not read Windows' list of services: {e}"))?;
     let mut plan = ServicePlan {
-        title: String::from("Windows Update and its helpers"),
+        title: UPDATE_TITLE.to_owned(),
         keys: Vec::new(),
         services: Vec::new(),
         also: Vec::new(),
@@ -81,7 +107,7 @@ pub fn plan(name: &str, source: &dyn ServiceSource) -> Result<ServicePlan, Strin
     };
     for key in members {
         // No service can be called that; also keeps rule names apart.
-        let config = if key.is_empty() || key.starts_with('@') {
+        let config = if key.is_empty() || key.starts_with('@') || key.chars().count() > MAX_KEY {
             None
         } else {
             source
@@ -414,7 +440,7 @@ pub mod tests {
         let text = plan.warnings.join(" ");
         assert!(text.contains("security updates") && text.contains("Microsoft Store"));
         assert!(!text.to_lowercase().contains("all updates"));
-        assert_eq!(plan.warnings.len(), 2, "no warning is repeated");
+        assert_eq!(plan.warnings.len(), 3, "no warning is repeated");
     }
 
     #[test]

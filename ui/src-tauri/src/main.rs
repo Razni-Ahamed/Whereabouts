@@ -339,6 +339,10 @@ fn describe(rule: &RuleSpec) -> (String, String) {
                 display_safe(app)
             ),
         ),
+        RuleSpec::Service { name } => (
+            format!("Block the Windows service {}?", display_safe(name)),
+            undo.to_owned(),
+        ),
         RuleSpec::Address { ip, app: None } => (
             format!("Block {ip} for every app?"),
             format!(

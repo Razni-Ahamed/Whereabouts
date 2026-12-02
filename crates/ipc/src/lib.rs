@@ -113,6 +113,12 @@ pub enum Request {
         /// What to block.
         rule: RuleSpec,
     },
+    /// What blocking a Windows service would do. Answered with
+    /// [`Response::ServicePlan`]; nothing is blocked.
+    ServicePlan {
+        /// As in [`RuleSpec::Service`].
+        name: String,
+    },
     /// Deletes a blocking rule and unblocks what it blocked.
     RemoveRule {
         /// The rule's ID.
@@ -412,6 +418,13 @@ pub enum RuleSpec {
         /// The program's full path, or `None` for every program.
         app: Option<String>,
     },
+    /// Every connection of a Windows service that runs in svchost, or of a
+    /// named set of them.
+    Service {
+        /// The service's key (`wuauserv`), or `@windows-update` for Windows
+        /// Update and its helpers.
+        name: String,
+    },
 }
 
 /// A saved blocking rule.
@@ -425,6 +438,12 @@ pub struct RuleView {
     pub created_secs: u64,
     /// For a domain rule: how many of its addresses are blocked now.
     pub blocked_addresses: u64,
+    /// For a service rule: the service's name for people.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Why this rule's block is lifted for now, if it is.
+    #[serde(default)]
+    pub lifted: Option<String>,
 }
 
 impl Request {
@@ -488,6 +507,17 @@ pub enum Response {
     },
     /// Answer to [`Request::DeleteAll`]: everything saved is deleted.
     Deleted {},
+    /// Answer to [`Request::ServicePlan`].
+    ServicePlan {
+        /// The rule's name for people (empty if refused).
+        title: String,
+        /// Every service that would be blocked.
+        services: Vec<ServiceName>,
+        /// What may go wrong.
+        warnings: Vec<String>,
+        /// Why Whereabouts would not block it.
+        refused: Option<String>,
+    },
     /// Answer to [`Request::ListRules`], [`Request::RemoveRule`] and
     /// [`Request::SetBlockingPaused`].
     Rules {
@@ -824,6 +854,32 @@ mod tests {
     }
 
     #[test]
+    fn service_rules_and_plans_round_trip() {
+        round_trip(Request::ServicePlan {
+            name: String::from("@windows-update"),
+        });
+        round_trip(Request::AddRule {
+            rule: RuleSpec::Service {
+                name: String::from("wuauserv"),
+            },
+        });
+        round_trip(Response::ServicePlan {
+            title: String::from("Windows Update"),
+            services: vec![ServiceName {
+                key: String::from("wuauserv"),
+                name: String::from("Windows Update"),
+            }],
+            warnings: vec![String::from("w")],
+            refused: None,
+        });
+        // A rule from an older service has no label.
+        let json = r#"{"id":1,"rule":{"kind":"service","name":"bits"},"created_secs":2,
+            "blocked_addresses":0}"#;
+        let view: RuleView = serde_json::from_str(json).unwrap();
+        assert_eq!((view.label, view.lifted), (None, None));
+    }
+
+    #[test]
     fn flows_from_an_older_service_have_no_services() {
         let json = r#"{"pid":7,"app":"svchost.exe","publisher":"Microsoft Windows Publisher",
             "publisher_confirmed":true,"protocol":"TCP","domain":null,"domain_trust":null,
@@ -930,6 +986,8 @@ mod tests {
         });
         round_trip(Response::Rules {
             rules: vec![RuleView {
+                label: None,
+                lifted: None,
                 id: 3,
                 rule: RuleSpec::App {
                     path: String::from(r"C:\Apps\x.exe"),
