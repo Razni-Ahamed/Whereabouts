@@ -1,6 +1,6 @@
 # Windows services behind svchost: design
 
-Date: 2026-12-02. Status: waiting for approval.
+Date: 2026-12-02. Status: approved 2026-12-02.
 Builds on `docs/design-spec.md` §5.3 (who made a connection) and §5.6 (blocking), as built in 0.4.1.
 
 "User decided" marks what the user chose. Everything else is a proposal from this document's author.
