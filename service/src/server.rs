@@ -864,6 +864,8 @@ mod tests {
             bytes_received: 1000,
             active: true,
             web_content: false,
+            is_svchost: false,
+            services: Vec::new(),
         }
     }
 

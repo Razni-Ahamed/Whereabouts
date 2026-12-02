@@ -18,6 +18,7 @@ use whereabouts_ipc::{DomainTrust, FlowView, MAX_FLOW_PATH, MAX_ROWS, PIPE_NAME,
 use whereabouts_store::{FlowRecord, Store};
 use whereabouts_win_capture::identity::{DevicePaths, lock_running_image};
 use whereabouts_win_capture::resolver::IdentityResolver;
+use whereabouts_win_capture::service::{RunningService, running_services};
 use whereabouts_win_capture::{Capture, CaptureCounts, process};
 
 /// Maximum number of events waiting between the capture thread and us.
@@ -43,6 +44,18 @@ pub(crate) const MAX_IDENTITIES: usize = 20_000;
 
 /// Longest text sent to clients per field, in characters.
 const CLIENT_TEXT: usize = 256;
+
+/// Most service names in one list of connections, so that it always fits in
+/// one message. Rows past it say only "Windows service".
+const MAX_LISTED_SERVICES: usize = 2_000;
+
+/// How often to look whether Windows' service list should be read: the loop
+/// turns once for every network event.
+const SERVICE_CHECK: Duration = Duration::from_secs(1);
+
+/// Reading Windows' service list should take a few milliseconds; the log says
+/// so when it takes longer than this.
+const SLOW_SERVICE_READ: Duration = Duration::from_millis(250);
 
 /// A flow together with the app name and process instance it had when
 /// recorded. The publisher is looked up from the instance's token when
@@ -252,6 +265,7 @@ pub fn run_engine(options: &Options) -> Result<(), String> {
 
     let started = Instant::now();
     let mut last_draw = Instant::now();
+    let mut services_checked = Instant::now();
     let mut table = FlowTable::new();
     let mut names = ProcessNames::new();
     let mut closed = Closed {
@@ -335,6 +349,17 @@ pub fn run_engine(options: &Options) -> Result<(), String> {
         }
         for identity in names.poll() {
             block_if_copy(&identity, &mut blocking, store.as_mut(), &live);
+        }
+        let reading = Instant::now();
+        if reading.duration_since(services_checked) >= SERVICE_CHECK {
+            services_checked = reading;
+            if names.needs_services(reading) {
+                names.read_services(running_services, reading);
+                let took = reading.elapsed();
+                if took > SLOW_SERVICE_READ {
+                    report!("reading Windows' list of services took {took:?}");
+                }
+            }
         }
         while let Ok(command) = commands.try_recv() {
             match command {
@@ -656,6 +681,9 @@ struct ProcessNames {
     next_token: u64,
     resolver: IdentityResolver,
     devices: DevicePaths,
+    /// `%SystemRoot%\System32\svchost.exe`.
+    svchost: String,
+    services: crate::service_names::ServiceNames,
 }
 
 impl ProcessNames {
@@ -666,7 +694,51 @@ impl ProcessNames {
             next_token: 0,
             resolver: IdentityResolver::start(),
             devices: DevicePaths::load(),
+            svchost: std::env::var("SystemRoot").unwrap_or_else(|_| String::from(r"C:\Windows"))
+                + r"\System32\svchost.exe",
+            services: crate::service_names::ServiceNames::new(),
         }
+    }
+
+    /// Whether `pid` runs Windows' own svchost (a program elsewhere with the
+    /// same name is not it).
+    fn is_svchost(&self, pid: u32) -> bool {
+        self.processes
+            .get(&pid)
+            .and_then(Option::as_ref)
+            .and_then(|info| info.path.as_deref())
+            .is_some_and(|path| path.eq_ignore_ascii_case(&self.svchost))
+    }
+
+    /// Whether Windows' list of services should be read now.
+    fn needs_services(&self, now: Instant) -> bool {
+        let running: Vec<u32> = self
+            .processes
+            .keys()
+            .copied()
+            .filter(|pid| self.is_svchost(*pid))
+            .collect();
+        self.services.needs_read(&running, now)
+    }
+
+    /// Reads Windows' list of services.
+    fn read_services(
+        &mut self,
+        read: impl FnOnce() -> std::io::Result<Vec<RunningService>>,
+        now: Instant,
+    ) {
+        self.services.refresh(read(), now);
+    }
+
+    /// Whether `row` was made by svchost, and the services in its process.
+    /// A row of an ended process takes nothing from the process that has its
+    /// number now.
+    fn services_of(&self, row: &Row) -> (bool, &[whereabouts_ipc::ServiceName]) {
+        let pid = row.key.pid;
+        if row.token.is_none() || row.token != self.token(pid) || !self.is_svchost(pid) {
+            return (false, &[]);
+        }
+        (true, self.services.of(pid))
     }
 
     fn new_token(&mut self) -> u64 {
@@ -767,6 +839,7 @@ impl ProcessNames {
             web_content: false,
         };
         self.processes.insert(pid, Some(info));
+        self.services.forget(pid);
     }
 
     /// Waits up to `limit` for identity checks still running, so a final
@@ -801,6 +874,7 @@ impl ProcessNames {
 
     fn forget(&mut self, pid: u32) {
         self.processes.remove(&pid);
+        self.services.forget(pid);
     }
 
     fn get(&self, pid: u32) -> &str {
@@ -1325,15 +1399,26 @@ fn publish(
     status: Status,
 ) {
     let max = usize::try_from(MAX_ROWS).unwrap_or(usize::MAX);
-    let flows: Vec<FlowView> = view
-        .rows
-        .iter()
-        .take(max)
-        .map(|row| flow_view(row, names, enricher))
-        .collect();
+    let flows = flow_views(&view.rows[..view.rows.len().min(max)], names, enricher);
     let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
     live.status = status;
     live.flows = flows;
+}
+
+/// The rows as clients see them, with at most [`MAX_LISTED_SERVICES`] service
+/// names in all.
+fn flow_views(rows: &[Row], names: &ProcessNames, enricher: &Enricher) -> Vec<FlowView> {
+    let mut left = MAX_LISTED_SERVICES;
+    rows.iter()
+        .map(|row| {
+            let mut view = flow_view(row, names, enricher);
+            if view.services.len() > left {
+                view.services.clear();
+            }
+            left -= view.services.len();
+            view
+        })
+        .collect()
 }
 
 /// A row as clients see it. Texts are made safe to show and bounded.
@@ -1355,6 +1440,7 @@ fn flow_view(row: &Row, names: &ProcessNames, enricher: &Enricher) -> FlowView {
         )
     };
     let (publisher, publisher_confirmed) = names.publisher_parts(row.token);
+    let (is_svchost, services) = names.services_of(row);
     FlowView {
         pid: row.key.pid,
         app: truncate(&row.app, CLIENT_TEXT),
@@ -1378,6 +1464,8 @@ fn flow_view(row: &Row, names: &ProcessNames, enricher: &Enricher) -> FlowView {
         bytes_received: row.stats.bytes_received,
         active: row.closed_at.is_none(),
         web_content: names.is_web_content(row.key.pid),
+        is_svchost,
+        services: services.to_vec(),
     }
 }
 
@@ -1964,6 +2052,125 @@ mod tests {
         assert!(has(whereabouts_store::ItemKind::Port, "443"));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn running(key: &str, display: &str, pid: u32) -> RunningService {
+        RunningService {
+            key: key.to_owned(),
+            display: display.to_owned(),
+            pid,
+        }
+    }
+
+    /// A started process of this program, as the console knows it.
+    fn started(names: &mut ProcessNames, pid: u32, path: &str) -> Option<u64> {
+        names.set_started(pid, path);
+        names.token(pid)
+    }
+
+    fn system_svchost() -> String {
+        let root = std::env::var("SystemRoot").unwrap();
+        format!(r"{root}\System32\svchost.exe")
+    }
+
+    /// A live row of `pid`.
+    fn row_of(names: &ProcessNames, pid: u32) -> Row {
+        let mut row = finished("203.0.113.1:443");
+        row.key.pid = pid;
+        row.token = names.token(pid);
+        row.closed_at = None;
+        row
+    }
+
+    #[test]
+    fn svchost_rows_carry_their_services() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, &system_svchost().to_uppercase());
+        started(&mut names, 20, &system_svchost());
+        assert!(names.needs_services(Instant::now()));
+        names.read_services(
+            || Ok(vec![running("wuauserv", "Windows Update", 10)]),
+            Instant::now(),
+        );
+        let known = flow_view(&row_of(&names, 10), &names, &enricher());
+        assert!(known.is_svchost);
+        assert_eq!(known.services.len(), 1);
+        assert_eq!(known.services[0].name, "Windows Update");
+        let unknown = flow_view(&row_of(&names, 20), &names, &enricher());
+        assert!(unknown.is_svchost && unknown.services.is_empty());
+    }
+
+    #[test]
+    fn a_fake_svchost_gets_no_service() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, r"C:\Temp\svchost.exe");
+        names.read_services(
+            || Ok(vec![running("wuauserv", "Windows Update", 10)]),
+            Instant::now(),
+        );
+        let view = flow_view(&row_of(&names, 10), &names, &enricher());
+        assert!(!view.is_svchost && view.services.is_empty());
+        assert!(!names.needs_services(Instant::now() + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn other_programs_get_no_service() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, r"C:\Windows\System32\spoolsv.exe");
+        names.read_services(
+            || Ok(vec![running("Spooler", "Print Spooler", 10)]),
+            Instant::now(),
+        );
+        let view = flow_view(&row_of(&names, 10), &names, &enricher());
+        assert!(!view.is_svchost && view.services.is_empty());
+    }
+
+    #[test]
+    fn a_closed_row_never_takes_a_later_process_service() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, r"C:\Apps\chat.exe");
+        let mut old = row_of(&names, 10);
+        old.closed_at = Some(Instant::now());
+        names.forget(10);
+        // Windows gives the number to a svchost process.
+        started(&mut names, 10, &system_svchost());
+        names.read_services(
+            || Ok(vec![running("wuauserv", "Windows Update", 10)]),
+            Instant::now(),
+        );
+        let view = flow_view(&old, &names, &enricher());
+        assert!(!view.is_svchost && view.services.is_empty());
+    }
+
+    #[test]
+    fn a_new_process_with_the_same_number_starts_unnamed() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, &system_svchost());
+        names.read_services(
+            || Ok(vec![running("wuauserv", "Windows Update", 10)]),
+            Instant::now(),
+        );
+        // Its exit was missed; a new svchost starts with the same number.
+        started(&mut names, 10, &system_svchost());
+        let view = flow_view(&row_of(&names, 10), &names, &enricher());
+        assert!(view.is_svchost && view.services.is_empty());
+    }
+
+    #[test]
+    fn a_message_never_holds_too_many_services() {
+        let mut names = ProcessNames::new();
+        started(&mut names, 10, &system_svchost());
+        let list: Vec<RunningService> = (0..32)
+            .map(|i| running(&format!("s{i}"), &format!("S{i}"), 10))
+            .collect();
+        names.read_services(|| Ok(list), Instant::now());
+        let rows: Vec<Row> = (0..100).map(|_| row_of(&names, 10)).collect();
+        let flows = flow_views(&rows, &names, &enricher());
+        assert_eq!(flows.len(), 100);
+        let listed: usize = flows.iter().map(|f| f.services.len()).sum();
+        assert!(listed <= MAX_LISTED_SERVICES, "{listed}");
+        assert_eq!(flows[0].services.len(), 32);
+        assert!(flows[99].is_svchost && flows[99].services.is_empty());
     }
 
     #[test]

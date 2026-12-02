@@ -663,7 +663,7 @@ pub struct ServiceName {
 ///
 /// Trust levels are separate fields rather than markers in the text, so a
 /// display that shortens the text cannot cut them off.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowView {
     /// Process ID.
     pub pid: u32,
@@ -706,6 +706,14 @@ pub struct FlowView {
     /// `app`, `path` and `publisher` are the app's.
     #[serde(default)]
     pub web_content: bool,
+    /// Made by Windows' own `System32\svchost.exe`, which runs other
+    /// Windows services.
+    #[serde(default)]
+    pub is_svchost: bool,
+    /// For svchost: the services in its process (at most
+    /// [`MAX_SERVICES_PER_FLOW`]). Empty when Windows couldn't tell.
+    #[serde(default)]
+    pub services: Vec<ServiceName>,
 }
 
 /// Saved totals for one app: one program file, told apart by its full
@@ -806,8 +814,24 @@ mod tests {
                 bytes_received: 5800,
                 active: false,
                 web_content: true,
+                is_svchost: true,
+                services: vec![ServiceName {
+                    key: String::from("wuauserv"),
+                    name: String::from("Windows Update"),
+                }],
             }],
         });
+    }
+
+    #[test]
+    fn flows_from_an_older_service_have_no_services() {
+        let json = r#"{"pid":7,"app":"svchost.exe","publisher":"Microsoft Windows Publisher",
+            "publisher_confirmed":true,"protocol":"TCP","domain":null,"domain_trust":null,
+            "owner":null,"country":null,"remote":"1.2.3.4:443","bytes_sent":1,
+            "bytes_received":2,"active":true}"#;
+        let flow: FlowView = serde_json::from_str(json).unwrap();
+        assert!(!flow.is_svchost);
+        assert!(flow.services.is_empty());
     }
 
     #[test]

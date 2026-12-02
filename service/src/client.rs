@@ -351,14 +351,14 @@ fn print_flows(flows: &[FlowView]) {
     }
     println!("\nTop flows now:");
     println!(
-        "{:>6}  {:<20} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
+        "{:>6}  {:<32} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
         "PID", "APP", "PUBLISHER", "PROTO", "DOMAIN", "OWNER", "CC", "REMOTE", "SENT", "RECEIVED"
     );
     for flow in flows {
         println!(
-            "{:>6}  {:<20} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
+            "{:>6}  {:<32} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
             flow.pid,
-            truncate(&flow.app, 20),
+            app_text(flow),
             publisher_text(flow),
             truncate(&flow.protocol, 5),
             domain_text(flow),
@@ -369,6 +369,17 @@ fn print_flows(flows: &[FlowView]) {
             format_bytes(flow.bytes_received)
         );
     }
+}
+
+/// APP column: svchost also says which Windows service it is.
+fn app_text(flow: &FlowView) -> String {
+    let text = match flow.services.as_slice() {
+        _ if !flow.is_svchost => flow.app.clone(),
+        [] => format!("{} (Windows service)", flow.app),
+        [one] => format!("{} ({})", flow.app, one.name),
+        many => format!("{} ({} services)", flow.app, many.len()),
+    };
+    truncate(&text, 32)
 }
 
 /// PUBLISHER column: `?` at the end if not confirmed as the running file.
@@ -413,6 +424,28 @@ mod tests {
     }
 
     #[test]
+    fn service_names_show_after_the_app() {
+        let name = |name: &str| whereabouts_ipc::ServiceName {
+            key: name.to_lowercase(),
+            name: name.to_owned(),
+        };
+        let mut flow = FlowView {
+            app: String::from("svchost.exe"),
+            is_svchost: true,
+            ..FlowView::default()
+        };
+        assert_eq!(app_text(&flow), "svchost.exe (Windows service)");
+        flow.services = vec![name("Windows Update")];
+        assert_eq!(app_text(&flow), "svchost.exe (Windows Update)");
+        flow.services = ["A", "B", "C", "D", "E"].map(name).to_vec();
+        assert_eq!(app_text(&flow), "svchost.exe (5 services)");
+        flow.app = String::from("curl.exe");
+        flow.is_svchost = false;
+        flow.services.clear();
+        assert_eq!(app_text(&flow), "curl.exe");
+    }
+
+    #[test]
     fn trust_markers_survive_shortening() {
         let mut flow = FlowView {
             pid: 1,
@@ -431,6 +464,8 @@ mod tests {
             bytes_received: 0,
             active: true,
             web_content: false,
+            is_svchost: false,
+            services: Vec::new(),
         };
         let publisher = publisher_text(&flow);
         assert!(publisher.ends_with("…?"), "{publisher}");
