@@ -100,16 +100,16 @@ Windows service                    (Windows couldn't tell)
 **Problem 2: shared processes.** If several services share a process, a block on one blocks them all.
 - Before blocking, look up who shares the process. If any of them is on the never-block list, refuse and say which.
 - Otherwise, the confirmation lists every service that will be blocked.
-- **A stopped service** can be blocked too (Windows Update and its helpers stop and start by themselves). Its settings show its group and security ID. Refuse it if a never-block service of the same `-k` group is sharing a process now, because the two could end up together. On most PCs with enough memory each service gets its own process, so this rarely applies.
+- **A stopped service** can be blocked too (Windows Update and its helpers stop and start by themselves). Its settings show its group and security ID. Refuse any service, running or stopped, if Windows can put it in one process with a never-block service: both are of the same `-k` group, and neither gets a process of its own (it is marked `SvcHostSplitDisable`, or the PC has too little memory). On most PCs with enough memory each service gets its own process, so this rarely applies. Changed after the final review (2026-12-03): the first version looked only at what was running.
 - Windows can change the grouping later. So check again on each 60-second refresh, when a blocked service starts (the list is re-read within 5 seconds of its process appearing), and at Whereabouts' own start. If a block would now hit a never-block service, **lift it and say so** (a note and a mark on the rule). Saved rules stay; they are only not applied.
 
 **Never-block list** (by service key; refused before anything is saved):
 
 | Group | Services |
 |---|---|
-| Name lookup and network | `Dnscache`, `Dhcp`, `nsi`, `NlaSvc`, `netprofm`, `iphlpsvc`, `WinHttpAutoProxySvc` |
+| Name lookup and network | `Dnscache`, `Dhcp`, `nsi`, `NlaSvc`, `netprofm`, `iphlpsvc`, `WinHttpAutoProxySvc`, `Wcmsvc` |
 | Wi-Fi, mobile, wired sign-in | `WlanSvc`, `WwanSvc`, `dot3svc`, `EapHost` |
-| VPN | `RasMan`, `IKEEXT`, `PolicyAgent` |
+| VPN | `RasMan`, `SstpSvc`, `NcaSvc`, `IKEEXT`, `PolicyAgent` |
 | Firewall and security | `BFE`, `mpssvc`, `WinDefend`, `wscsvc`, `CryptSvc` (certificate checks) |
 | Windows core | `RpcSs`, `RpcEptMapper`, `DcomLaunch`, `LSM`, `PlugPlay`, `Power`, `BrokerInfrastructure`, `SystemEventsBroker`, `EventLog`, `ProfSvc`, `Schedule`, `gpsvc` |
 

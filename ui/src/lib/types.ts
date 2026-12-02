@@ -104,7 +104,7 @@ export interface RuleView {
   blocked_addresses: number;
   /** For a service rule: the service's name for people. */
   label?: string | null;
-  /** Why the rule's block is lifted for now. */
+  /** Why the rule is not (fully) applied now. */
   lifted?: string | null;
 }
 

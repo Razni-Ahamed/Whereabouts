@@ -311,7 +311,7 @@ fn rule_columns(rule: &RuleView) -> (&'static str, String, String) {
                 "{}{}",
                 display_safe(rule.label.as_deref().unwrap_or(name)),
                 if rule.lifted.is_some() {
-                    " (lifted)"
+                    " (not applied)"
                 } else {
                     ""
                 }
@@ -491,7 +491,7 @@ mod tests {
         rule.lifted = Some(String::from("why"));
         assert_eq!(
             rule_columns(&rule).1,
-            "Windows Update and its helpers (lifted)"
+            "Windows Update and its helpers (not applied)"
         );
         rule.label = None;
         rule.lifted = None;

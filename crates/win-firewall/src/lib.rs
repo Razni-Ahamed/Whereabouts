@@ -38,7 +38,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows::core::GUID;
 
-pub use guard::{Refusal, check_service, service_warning};
+pub use guard::{NEEDED_SERVICES, Refusal, check_service, service_warning};
 pub use wfp::dns_servers;
 use wfp::{Engine, FilterSpec, Scope};
 

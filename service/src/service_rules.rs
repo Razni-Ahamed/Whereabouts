@@ -3,16 +3,15 @@
 //!
 //! A block matches a service's own ID, which is on its whole process: every
 //! service sharing that process is blocked with it. So a service is refused
-//! when Windows needs something in its process, now or (for a stopped one)
-//! likely later.
+//! when Windows needs something in its process, or could put it there.
 
 use std::io;
 
 use whereabouts_ipc::ServiceName;
 use whereabouts_win_capture::service::{
-    RunningService, ServiceConfig, running_services, service_config, service_sid,
+    RunningService, ServiceConfig, is_service_key, running_services, service_config, service_sid,
 };
-use whereabouts_win_firewall::{check_service, service_warning};
+use whereabouts_win_firewall::{NEEDED_SERVICES, check_service, service_warning};
 
 use crate::service_names::service_name;
 
@@ -22,9 +21,6 @@ pub const UPDATE_RULE: &str = "@windows-update";
 
 /// The services that find, download and install updates.
 pub const UPDATE_SERVICES: [&str; 5] = ["wuauserv", "UsoSvc", "WaaSMedicSvc", "BITS", "DoSvc"];
-
-/// Most characters Windows allows in a service's key.
-const MAX_KEY: usize = 256;
 
 /// The services a rule's `name` stands for.
 pub fn members(name: &str) -> Vec<String> {
@@ -107,7 +103,7 @@ pub fn plan(name: &str, source: &dyn ServiceSource) -> Result<ServicePlan, Strin
     };
     for key in members {
         // No service can be called that; also keeps rule names apart.
-        let config = if key.is_empty() || key.starts_with('@') || key.chars().count() > MAX_KEY {
+        let config = if key.starts_with('@') || !is_service_key(key) {
             None
         } else {
             source
@@ -120,8 +116,8 @@ pub fn plan(name: &str, source: &dyn ServiceSource) -> Result<ServicePlan, Strin
             }
             return Err(String::from("there is no Windows service with that name"));
         };
+        check(key, &config, &running, source)?;
         let shown = service_name(key, &config.display);
-        check(key, &shown, &config, &running, source)?;
         plan.keys.push(key.to_lowercase());
         plan.services.push(shown);
     }
@@ -151,21 +147,22 @@ pub fn plan(name: &str, source: &dyn ServiceSource) -> Result<ServicePlan, Strin
     Ok(plan)
 }
 
-/// Why the service `key` may not be blocked, if so.
-fn check(
+/// Why the service `key` may not be blocked, if so. Asked before saving a
+/// rule, and again each time it is applied.
+pub fn check(
     key: &str,
-    shown: &ServiceName,
     config: &ServiceConfig,
     running: &[RunningService],
     source: &dyn ServiceSource,
 ) -> Result<(), String> {
+    let shown = service_name(key, &config.display);
     if !config.in_svchost {
         return Err(format!(
             "{} has a program of its own: block the program instead",
             shown.name
         ));
     }
-    if !config.has_sid {
+    if !config.has_sid || config.per_user {
         return Err(String::from(
             "Windows gives this service no ID, so a block would do nothing",
         ));
@@ -178,38 +175,32 @@ fn check(
             shown.name, needed.name
         ));
     }
-    let stopped = !running.iter().any(|s| s.key.eq_ignore_ascii_case(key));
-    if stopped && let Some(needed) = needed_in_shared_group(config, running, source) {
+    if let Some(needed) = could_join(config, source) {
         return Err(format!(
-            "{} could start in one process with {}, which Windows needs, so blocking it could \
-             cut this computer off",
-            shown.name, needed.name
+            "{} and {needed}, which Windows needs, can run in one process on this computer, so \
+             blocking it could cut this computer off",
+            shown.name
         ));
     }
     Ok(())
 }
 
-/// A service Windows needs that is in `config`'s svchost group and shares
-/// its process with another service: this computer puts services of one
-/// group together.
-fn needed_in_shared_group(
-    config: &ServiceConfig,
-    running: &[RunningService],
-    source: &dyn ServiceSource,
-) -> Option<ServiceName> {
-    let group = config.group.as_ref()?;
-    running
+/// A service Windows needs that Windows can put in the same process as the
+/// service set up like `config`, running or not: both are of one group, and
+/// neither has a process of its own. One whose settings can't be read counts.
+fn could_join(config: &ServiceConfig, source: &dyn ServiceSource) -> Option<String> {
+    if config.own_process {
+        return None;
+    }
+    NEEDED_SERVICES
         .iter()
-        .filter(|s| check_service(&s.key).is_err())
-        .filter(|s| running.iter().any(|o| o.pid == s.pid && o.key != s.key))
-        .find(|s| {
-            source
-                .config(&s.key)
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.group.as_ref() == Some(group))
+        .find_map(|key| match source.config(key) {
+            Ok(Some(needed)) if !needed.own_process && needed.group == config.group => {
+                Some(service_name(key, &needed.display).name)
+            }
+            Ok(_) => None,
+            Err(_) => Some((*key).to_owned()),
         })
-        .map(|s| service_name(&s.key, &s.display))
 }
 
 /// Other services in the same processes as `keys`, by name.
@@ -254,6 +245,12 @@ pub mod tests {
     pub struct Fake {
         services: HashMap<String, (String, u32, String, bool, bool)>,
         pub unreadable: bool,
+        /// Services (lower case) Windows keeps together with their group.
+        pub together: Vec<String>,
+        /// Services (lower case) that run for each user.
+        pub per_user: Vec<String>,
+        /// Services (lower case) whose settings can't be read.
+        pub unreadable_settings: Vec<String>,
     }
 
     impl Fake {
@@ -302,6 +299,10 @@ pub mod tests {
         }
 
         fn config(&self, key: &str) -> io::Result<Option<ServiceConfig>> {
+            let has = |list: &[String]| list.contains(&key.to_lowercase());
+            if has(&self.unreadable_settings) {
+                return Err(io::Error::other("unreadable settings"));
+            }
             Ok(self
                 .services
                 .iter()
@@ -311,6 +312,8 @@ pub mod tests {
                     in_svchost: s.3,
                     group: Some(s.2.clone()),
                     has_sid: s.4,
+                    own_process: !has(&self.together),
+                    per_user: has(&self.per_user),
                 }))
         }
 
@@ -427,17 +430,61 @@ pub mod tests {
 
     #[test]
     fn a_stopped_service_that_would_join_a_needed_one_is_refused() {
-        let fake = Fake::default()
-            .with("DoSvc", 0, "networkservice")
-            .with("Dnscache", 10, "networkservice")
-            .with("Other", 10, "networkservice");
+        let together = |keys: &[&str]| keys.iter().map(|k| (*k).to_lowercase()).collect();
+        let mut fake = Fake::default().with("DoSvc", 0, "networkservice").with(
+            "Dnscache",
+            0,
+            "networkservice",
+        );
+        fake.together = together(&["DoSvc", "Dnscache"]);
         assert!(refusal("DoSvc", &fake).contains("Dnscache name"));
-        // Another group sharing a process says nothing about this one.
-        let elsewhere = Fake::default()
-            .with("DoSvc", 0, "netsvcs")
-            .with("RpcSs", 10, "rpcss")
-            .with("RpcEptMapper", 10, "rpcss");
-        assert!(plan("DoSvc", &elsewhere).is_ok());
+        // Also when both run, each alone for now, or only one of them.
+        for (a, b) in [(10, 11), (10, 0), (0, 11)] {
+            fake.set("DoSvc", a, "networkservice", true, true);
+            fake.set("Dnscache", b, "networkservice", true, true);
+            assert!(refusal("DoSvc", &fake).contains("Dnscache name"), "{a} {b}");
+        }
+        // Either in a process of its own, or another group: safe.
+        fake.together = together(&["Dnscache"]);
+        assert!(plan("DoSvc", &fake).is_ok());
+        fake.together = together(&["DoSvc"]);
+        assert!(plan("DoSvc", &fake).is_ok());
+        fake.together = together(&["DoSvc", "Dnscache"]);
+        fake.set("Dnscache", 0, "elsewhere", true, true);
+        assert!(plan("DoSvc", &fake).is_ok());
+    }
+
+    #[test]
+    fn a_needed_service_that_cannot_be_read_counts_as_sharing() {
+        let mut fake = Fake::default().with("DoSvc", 0, "networkservice");
+        fake.together = vec![String::from("dosvc")];
+        fake.unreadable_settings = vec![String::from("dnscache")];
+        assert!(refusal("DoSvc", &fake).contains("dnscache"));
+    }
+
+    #[test]
+    fn per_user_services_are_refused() {
+        // Windows gives an ID to the template, but not to the copies that
+        // run: a block would do nothing.
+        let mut fake = Fake::default().with("CDPUserSvc", 0, "unistacksvcgroup");
+        fake.per_user = vec![String::from("cdpusersvc")];
+        assert_eq!(
+            refusal("CDPUserSvc", &fake),
+            "Windows gives this service no ID, so a block would do nothing"
+        );
+    }
+
+    #[test]
+    fn hidden_characters_are_refused() {
+        let fake = Fake::updates();
+        for name in ["BITS\0x", "BITS\0", "BI\nTS", "BITS\u{85}"] {
+            assert!(
+                refusal(name, &fake).contains("no Windows service"),
+                "{name:?}"
+            );
+        }
+        assert!(refusal("Dnscache\0x", &Fake::default()).contains("no Windows service"));
+        assert!(plan("Dnscache\0x", &Windows).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
     OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
@@ -25,6 +26,7 @@ use windows::Win32::System::Services::{
     SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_SID_INFO,
     SERVICE_STATUS_PROCESS, SERVICE_WIN32,
 };
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
 /// Name of the Windows DNS Client service.
@@ -97,6 +99,72 @@ pub struct ServiceConfig {
     /// Whether its process carries the service's own security ID, which a
     /// block needs.
     pub has_sid: bool,
+    /// Whether Windows gives it a process of its own. Otherwise its process
+    /// can also hold the other services of its group that have none.
+    pub own_process: bool,
+    /// Whether it runs as a copy for each signed-in user. The copies have no
+    /// security ID, whatever `has_sid` says.
+    pub per_user: bool,
+}
+
+/// Windows gives services a process of their own from this much memory (KB)
+/// if the computer has no setting of its own.
+const DEFAULT_SPLIT_KB: u32 = 3_670_016;
+
+/// Service types (`winsvc.h`): a per-user service, and a copy of one.
+const USER_SERVICE: u32 = 0x40;
+const USER_SERVICE_COPY: u32 = 0x80;
+
+/// Most characters Windows allows in a service's key.
+const MAX_KEY: usize = 256;
+
+/// Whether `key` can be a service's key. Refuses hidden characters: Windows
+/// stops reading at a zero, so `Dnscache\0x` would be the real `Dnscache`
+/// under a name no check knows.
+pub fn is_service_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().count() <= MAX_KEY
+        && !key.chars().any(|c| c.is_control() || c == '\\' || c == '/')
+}
+
+/// A number in the registry under `HKEY_LOCAL_MACHINE`, if it is there.
+fn registry_number(key: &str, value: &str) -> Option<u32> {
+    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    let mut number = 0u32;
+    let mut size = u32::try_from(size_of::<u32>()).ok()?;
+    // SAFETY: the strings and the number live for the call, and `size` is
+    // the number's size.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut number).cast()),
+            Some(&mut size),
+        )
+    };
+    code.is_ok().then_some(number)
+}
+
+/// This computer's memory in KB; 0 if Windows won't say.
+fn memory_kb() -> u64 {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).unwrap_or_default(),
+        ..Default::default()
+    };
+    // SAFETY: `status` is valid for the call and says its own size.
+    match unsafe { GlobalMemoryStatusEx(&mut status) } {
+        Ok(()) => status.ullTotalPhys / 1024,
+        Err(_) => 0,
+    }
+}
+
+/// Whether Windows gives a service a process of its own: it is not marked to
+/// stay together with its group, and there is enough memory.
+fn has_own_process(kept_together: bool, memory_kb: u64, threshold_kb: u32) -> bool {
+    !kept_together && memory_kb > u64::from(threshold_kb)
 }
 
 /// Attempts at reading the list while services keep starting.
@@ -191,6 +259,9 @@ pub fn running_services() -> io::Result<Vec<RunningService>> {
 /// How the service `key` is set up; `None` if there is no such service.
 /// Needs no administrator rights.
 pub fn service_config(key: &str) -> io::Result<Option<ServiceConfig>> {
+    if !is_service_key(key) {
+        return Ok(None);
+    }
     // SAFETY: null names select the local service control manager.
     let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?;
     let manager = ServiceHandle(manager);
@@ -221,10 +292,11 @@ pub fn service_config(key: &str) -> io::Result<Option<ServiceConfig>> {
     // SAFETY: the buffer is aligned and `size` bytes long.
     unsafe { QueryServiceConfigW(service.0, Some(config), size, &mut needed) }?;
     // SAFETY: Windows filled the structure; its strings point into `buffer`.
-    let (image, display) = unsafe {
+    let (image, display, kind) = unsafe {
         (
             text_at((*config).lpBinaryPathName),
             text_at((*config).lpDisplayName),
+            (*config).dwServiceType.0,
         )
     };
 
@@ -250,6 +322,20 @@ pub fn service_config(key: &str) -> io::Result<Option<ServiceConfig>> {
         group: svchost_group(&image),
         // 1 = unrestricted, 3 = restricted; 0 = none.
         has_sid: sid.dwServiceSidType != 0,
+        own_process: has_own_process(
+            registry_number(
+                &format!(r"SYSTEM\CurrentControlSet\Services\{key}"),
+                "SvcHostSplitDisable",
+            )
+            .is_some_and(|value| value != 0),
+            memory_kb(),
+            registry_number(
+                r"SYSTEM\CurrentControlSet\Control",
+                "SvcHostSplitThresholdInKB",
+            )
+            .unwrap_or(DEFAULT_SPLIT_KB),
+        ),
+        per_user: kind & (USER_SERVICE | USER_SERVICE_COPY) != 0,
     }))
 }
 
@@ -281,7 +367,7 @@ fn svchost_group(image: &str) -> Option<String> {
 /// on the service's process.
 pub fn service_sid(key: &str) -> io::Result<String> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "not a service name");
-    if key.is_empty() || key.contains(['\\', '/']) {
+    if !is_service_key(key) {
         return Err(invalid());
     }
     let account = HSTRING::from(format!(r"NT SERVICE\{key}"));
@@ -366,6 +452,33 @@ mod tests {
         assert!(config.in_svchost && config.has_sid);
         assert_eq!(config.group.as_deref(), Some("networkservice"));
         assert!(!config.display.is_empty());
+    }
+
+    #[test]
+    fn hidden_characters_never_name_a_real_service() {
+        // Windows stops reading at the zero: this would be the real one.
+        for name in ["Dnscache\0x", "Dnscache\0", "Dns\ncache", "a/b", r"a\b", ""] {
+            assert!(service_config(name).unwrap().is_none(), "{name:?}");
+            assert!(service_sid(name).is_err(), "{name:?}");
+        }
+        assert!(service_config(&"x".repeat(257)).unwrap().is_none());
+    }
+
+    #[test]
+    fn services_windows_keeps_together_are_told_apart() {
+        // Marked to stay in one process on every Windows 10 and 11.
+        let rpc = service_config("RpcSs").unwrap().unwrap();
+        assert!(!rpc.own_process);
+        assert!(!rpc.per_user);
+    }
+
+    #[test]
+    fn little_memory_puts_every_service_together() {
+        // (marked to stay together, memory, threshold), in KB.
+        assert!(has_own_process(false, 16_000_000, 3_670_016));
+        assert!(!has_own_process(true, 16_000_000, 3_670_016));
+        assert!(!has_own_process(false, 3_670_016, 3_670_016));
+        assert!(!has_own_process(false, 2_000_000, 3_670_016));
     }
 
     #[test]

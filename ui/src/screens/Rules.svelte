@@ -104,7 +104,7 @@
                 </span>
               {/if}
               {#if view.lifted}
-                <span class="chip chip-warn" title={view.lifted}><TriangleAlert size={13} /> Lifted for now</span>
+                <span class="chip chip-warn" title={view.lifted}><TriangleAlert size={13} /> Not applied now</span>
               {/if}
               <span class="muted since">Since {since.format(new Date(view.created_secs * 1000))}</span>
             </span>

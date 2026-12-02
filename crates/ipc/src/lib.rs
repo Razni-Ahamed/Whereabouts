@@ -441,7 +441,7 @@ pub struct RuleView {
     /// For a service rule: the service's name for people.
     #[serde(default)]
     pub label: Option<String>,
-    /// Why this rule's block is lifted for now, if it is.
+    /// For a service rule: why it is not (fully) applied now, if so.
     #[serde(default)]
     pub lifted: Option<String>,
 }

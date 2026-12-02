@@ -75,7 +75,7 @@ pub fn check_program(path: &Path, system_root: &Path) -> Result<(), Refusal> {
 /// Windows services that keep a computer online or safe: name lookups and
 /// the network, joining networks, VPN, the firewall and security, and the
 /// core of Windows.
-const NEEDED_SERVICES: [&str; 31] = [
+pub const NEEDED_SERVICES: [&str; 34] = [
     "dnscache",
     "dhcp",
     "nsi",
@@ -83,11 +83,14 @@ const NEEDED_SERVICES: [&str; 31] = [
     "netprofm",
     "iphlpsvc",
     "winhttpautoproxysvc",
+    "wcmsvc",
     "wlansvc",
     "wwansvc",
     "dot3svc",
     "eaphost",
     "rasman",
+    "sstpsvc",
+    "ncasvc",
     "ikeext",
     "policyagent",
     "bfe",
@@ -232,7 +235,10 @@ mod tests {
 
     #[test]
     fn every_never_block_service_is_refused() {
-        for key in NEVER.into_iter().chain(["gpsvc"]) {
+        for key in NEVER
+            .into_iter()
+            .chain(["gpsvc", "SstpSvc", "NcaSvc", "Wcmsvc"])
+        {
             for spelling in [key.to_owned(), key.to_lowercase(), key.to_uppercase()] {
                 assert!(check_service(&spelling).is_err(), "{spelling}");
             }
