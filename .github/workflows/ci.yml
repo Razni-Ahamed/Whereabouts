@@ -85,6 +85,8 @@ jobs:
         run: cargo test -p whereabouts-win-capture --lib dns_cache -- --ignored
       - name: Live blocking tests (test scope and a copy of curl only)
         run: cargo test -p whereabouts-win-firewall --test live_block -- --ignored --test-threads=1
+      - name: Live service blocking tests (test scope; only on GitHub's machines)
+        run: cargo test -p whereabouts-win-firewall --test live_service -- --ignored --test-threads=1 --nocapture
       - name: Blocking end to end (engine, command line and a copy of curl)
         run: |
           cargo build -p whereabouts-service

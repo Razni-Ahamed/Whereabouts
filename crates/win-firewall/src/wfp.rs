@@ -11,7 +11,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
     GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
@@ -20,9 +20,10 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
     FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
     FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET,
-    FWP_UINT8, FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
+    FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8, FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
+    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
     FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
@@ -30,6 +31,10 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
@@ -43,11 +48,15 @@ const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 
-/// The WFP provider and sublayer that hold one set of filters.
+/// The WFP provider and sublayers that hold one set of filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
     pub provider: GUID,
     pub sublayer: GUID,
+    /// The sublayer of service blocks. A block in any sublayer stands even
+    /// if another sublayer allows, so our own "never block svchost" allows,
+    /// which have the highest weight in `sublayer`, do not undo them.
+    pub services: GUID,
     pub name: &'static str,
 }
 
@@ -66,6 +75,70 @@ pub struct FilterSpec<'a> {
     /// Allow instead of block. Allows outrank our blocks (they have a
     /// higher weight in our sublayer); they never affect other sublayers.
     pub permit: bool,
+    /// Only connections whose token carries this service's ID
+    /// (`S-1-5-80-…`).
+    pub service_sid: Option<&'a str>,
+}
+
+impl FilterSpec<'_> {
+    /// The sublayer this filter belongs in.
+    pub fn sublayer(&self, scope: &Scope) -> GUID {
+        if self.service_sid.is_some() {
+            scope.services
+        } else {
+            scope.sublayer
+        }
+    }
+}
+
+/// The security descriptor (as text) that matches only tokens carrying the
+/// service ID `sid`. Anything but a service ID is refused, so no text can
+/// change what the descriptor means.
+pub fn service_descriptor(sid: &str) -> io::Result<String> {
+    let numbers = sid.strip_prefix("S-1-5-80-").unwrap_or_default();
+    let valid = numbers
+        .split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        Ok(format!("O:LSD:(A;;CC;;;{sid})"))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a Windows service's ID",
+        ))
+    }
+}
+
+/// A self-relative security descriptor, freed when dropped.
+struct Descriptor {
+    pointer: PSECURITY_DESCRIPTOR,
+    size: u32,
+}
+
+impl Descriptor {
+    fn for_service(sid: &str) -> io::Result<Self> {
+        let text = HSTRING::from(service_descriptor(sid)?);
+        let mut pointer = PSECURITY_DESCRIPTOR::default();
+        let mut size = 0u32;
+        // SAFETY: `text` lives for the call; `pointer` receives a block from
+        // LocalAlloc, freed in Drop.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &text,
+                SDDL_REVISION_1,
+                &mut pointer,
+                Some(&mut size),
+            )
+        }?;
+        Ok(Self { pointer, size })
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by the conversion; freed exactly once.
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.pointer.0))) };
+    }
 }
 
 /// Weights of our blocks and of our allows (exemptions) in our sublayer:
@@ -222,10 +295,17 @@ impl Engine {
             weight: 0x8000,
             ..Default::default()
         };
-        // SAFETY: `sublayer` and everything it points to live for the call.
-        let code = unsafe { FwpmSubLayerAdd0(self.0, &sublayer, None) };
-        if code != FWP_E_ALREADY_EXISTS {
-            check(code, "adding the Whereabouts WFP sublayer")?;
+        let services = FWPM_SUBLAYER0 {
+            subLayerKey: scope.services,
+            ..sublayer
+        };
+        for sublayer in [&sublayer, &services] {
+            // SAFETY: `sublayer` and everything it points to live for the
+            // call.
+            let code = unsafe { FwpmSubLayerAdd0(self.0, sublayer, None) };
+            if code != FWP_E_ALREADY_EXISTS {
+                check(code, "adding a Whereabouts WFP sublayer")?;
+            }
         }
         Ok(())
     }
@@ -274,6 +354,21 @@ impl Engine {
             }
             None => {}
         }
+        let descriptor = spec.service_sid.map(Descriptor::for_service).transpose()?;
+        let mut service = descriptor.as_ref().map(|d| FWP_BYTE_BLOB {
+            size: d.size,
+            data: d.pointer.0.cast(),
+        });
+        if let Some(service) = &mut service {
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_ALE_USER_ID,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { sd: service },
+                },
+            });
+        }
         if conditions.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -309,7 +404,7 @@ impl Engine {
                 data: data.as_mut_ptr(),
             },
             layerKey: spec.layer,
-            subLayerKey: scope.sublayer,
+            subLayerKey: spec.sublayer(scope),
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT8,
                 Anonymous: FWP_VALUE0_0 {
@@ -333,8 +428,8 @@ impl Engine {
             ..Default::default()
         };
         // SAFETY: `filter` and everything it points to (strings, data,
-        // conditions, the app ID blob, the IPv6 bytes) live until after
-        // the call.
+        // conditions, the app ID blob, the IPv6 bytes, the security
+        // descriptor) live until after the call.
         let code = unsafe { FwpmFilterAdd0(self.0, &filter, None, None) };
         if code == FWP_E_ALREADY_EXISTS {
             return Ok(());
@@ -413,12 +508,14 @@ impl Engine {
         result.map(|()| found)
     }
 
-    /// Removes the scope's sublayer and provider (after its filters).
+    /// Removes the scope's sublayers and provider (after its filters).
     pub fn remove_scope(&self, scope: &Scope) -> io::Result<()> {
-        // SAFETY: the keys are valid GUIDs for the calls.
-        let code = unsafe { FwpmSubLayerDeleteByKey0(self.0, &scope.sublayer) };
-        if code != FWP_E_SUBLAYER_NOT_FOUND && code != FWP_E_NOT_FOUND {
-            check(code, "removing the Whereabouts WFP sublayer")?;
+        for sublayer in [&scope.sublayer, &scope.services] {
+            // SAFETY: the keys are valid GUIDs for the calls.
+            let code = unsafe { FwpmSubLayerDeleteByKey0(self.0, sublayer) };
+            if code != FWP_E_SUBLAYER_NOT_FOUND && code != FWP_E_NOT_FOUND {
+                check(code, "removing a Whereabouts WFP sublayer")?;
+            }
         }
         // SAFETY: as above.
         let code = unsafe { FwpmProviderDeleteByKey0(self.0, &scope.provider) };
