@@ -167,11 +167,12 @@ export function demoLive(): Live {
 // Demo blocking rules, kept in memory while the page is open.
 const day = 86_400;
 const now = () => Math.floor(Date.now() / 1000);
-let nextId = 3;
+let nextId = 4;
 const demo: Rules = {
   rules: [
     { id: 1, rule: { kind: 'domain', name: 'connect.facebook.net', app: null }, created_secs: now() - 3 * day, blocked_addresses: 2 },
     { id: 2, rule: { kind: 'app', path: PATHS['updater.exe'] ?? 'updater.exe' }, created_secs: now() - 2 * 3600, blocked_addresses: 0 },
+    { id: 3, rule: { kind: 'service', name: 'bits' }, created_secs: now() - 600, blocked_addresses: 0, label: 'Background Intelligent Transfer Service', lifted: 'Lifted: Background Intelligent Transfer Service now shares a process with DNS Client, which Windows needs.' },
   ],
   paused: false,
 };
@@ -195,12 +196,24 @@ export async function demoAddRule(
       },
     };
   }
+  if (rule.kind === 'service' && rule.name.toLowerCase() === 'dnscache') {
+    return {
+      ok: false,
+      problem: { kind: 'other', message: 'Not blocked: Windows needs the service Dnscache to stay online and safe, so Whereabouts never blocks it' },
+    };
+  }
   if (!window.confirm(`Demo: block ${JSON.stringify(rule)}?`)) return { ok: true, value: null };
   // Like the service: the same rule again is the existing one.
   const existing = demo.rules.find((r) => JSON.stringify(r.rule) === JSON.stringify(rule));
   if (existing) return { ok: true, value: { id: existing.id, already: true } };
   const id = nextId++;
-  demo.rules.push({ id, rule, created_secs: now(), blocked_addresses: rule.kind === 'domain' ? 1 : 0 });
+  const label =
+    rule.kind !== 'service'
+      ? null
+      : rule.name === '@windows-update'
+        ? 'Windows Update and its helpers'
+        : (Object.values(SERVICES).flat().find((s) => s.key === rule.name)?.name ?? rule.name);
+  demo.rules.push({ id, rule, created_secs: now(), blocked_addresses: rule.kind === 'domain' ? 1 : 0, label });
   return { ok: true, value: { id, already: false } };
 }
 

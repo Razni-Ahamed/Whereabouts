@@ -37,7 +37,7 @@ use whereabouts_client::{Client, Problem, ProblemKind, unexpected};
 use whereabouts_core::text::display_safe;
 use whereabouts_ipc::{
     AppTotals, DELETE_ALL_CONFIRMATION, EXPORT_PAGE_ROWS, FlowView, GoesAnywhereChoice, MAX_HOURS,
-    MAX_ROWS, PIPE_NAME, ProfileView, Request, Response, RuleSpec, RuleView, Status,
+    MAX_ROWS, PIPE_NAME, ProfileView, Request, Response, RuleSpec, RuleView, ServiceName, Status,
 };
 
 /// The service's status and current flows.
@@ -339,10 +339,8 @@ fn describe(rule: &RuleSpec) -> (String, String) {
                 display_safe(app)
             ),
         ),
-        RuleSpec::Service { name } => (
-            format!("Block the Windows service {}?", display_safe(name)),
-            undo.to_owned(),
-        ),
+        // Asked about with what the service says (see `describe_service`).
+        RuleSpec::Service { name } => describe_service(name, &[], &[]),
         RuleSpec::Address { ip, app: None } => (
             format!("Block {ip} for every app?"),
             format!(
@@ -351,6 +349,34 @@ fn describe(rule: &RuleSpec) -> (String, String) {
             ),
         ),
     }
+}
+
+/// What the confirmation dialog says for a Windows service: its title and
+/// text.
+fn describe_service(
+    title: &str,
+    services: &[ServiceName],
+    warnings: &[String],
+) -> (String, String) {
+    let list: Vec<String> = services
+        .iter()
+        .map(|s| format!("• {} ({})", display_safe(&s.name), display_safe(&s.key)))
+        .collect();
+    let mut parts = vec![format!(
+        "These Windows services will not be able to connect:\n{}",
+        list.join("\n")
+    )];
+    parts.extend(warnings.iter().map(|w| display_safe(w)));
+    parts.push(String::from(
+        "When a service connects on behalf of a program or person, the block may not stop it.",
+    ));
+    parts.push(String::from(
+        "You can unblock it at any time on the Rules screen.",
+    ));
+    (
+        format!("Block {}?", display_safe(title)),
+        parts.join("\n\n"),
+    )
 }
 
 /// A rule the service saved (or already had).
@@ -373,7 +399,27 @@ async fn add_rule(
 ) -> Result<Option<Added>, Problem> {
     let connection = Arc::clone(&connection);
     blocking(move || {
-        let (title, message) = describe(&rule);
+        let (title, message) = match &rule {
+            RuleSpec::Service { name } => {
+                let ask = Request::ServicePlan { name: name.clone() };
+                let plan = connection.with(|client| match client.ask(&ask)? {
+                    Response::ServicePlan {
+                        title,
+                        services,
+                        warnings,
+                        refused,
+                    } => Ok(match refused {
+                        Some(refused) => Err(refused),
+                        None => Ok(describe_service(&title, &services, &warnings)),
+                    }),
+                    other => Err(unexpected(&other)),
+                })?;
+                plan.map_err(|refused| {
+                    Problem::other(format!("Not blocked: {}", display_safe(&refused)))
+                })?
+            }
+            rule => describe(rule),
+        };
         let confirmed = app
             .dialog()
             .message(message)
@@ -922,6 +968,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_confirmations_list_every_service_and_warning() {
+        let service = |key: &str, name: &str| ServiceName {
+            key: key.to_owned(),
+            name: name.to_owned(),
+        };
+        let (title, text) = describe_service(
+            "Windows Update and its helpers",
+            &[
+                service("wuauserv", "Windows Update"),
+                service("bits", "B\u{1b}ITS"),
+            ],
+            &[
+                String::from("First warning."),
+                String::from("Second warning."),
+            ],
+        );
+        assert_eq!(title, "Block Windows Update and its helpers?");
+        for part in [
+            "Windows Update (wuauserv)",
+            "B?ITS (bits)",
+            "First warning.",
+            "Second warning.",
+            "Rules screen",
+            "on behalf of",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.to_lowercase().contains("all updates"));
+    }
 
     #[test]
     fn confirmations_say_exactly_what_is_blocked() {

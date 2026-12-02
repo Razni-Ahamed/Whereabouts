@@ -92,7 +92,8 @@ export interface Problem {
 export type RuleSpec =
   | { kind: 'app'; path: string }
   | { kind: 'domain'; name: string; app: string | null }
-  | { kind: 'address'; ip: string; app: string | null };
+  | { kind: 'address'; ip: string; app: string | null }
+  | { kind: 'service'; name: string };
 
 export interface RuleView {
   id: number;
@@ -101,6 +102,10 @@ export interface RuleView {
   created_secs: number;
   /** For a domain rule: how many of its addresses are blocked now. */
   blocked_addresses: number;
+  /** For a service rule: the service's name for people. */
+  label?: string | null;
+  /** Why the rule's block is lifted for now. */
+  lifted?: string | null;
 }
 
 /** A rule the service saved, or already had (then nothing new was blocked). */

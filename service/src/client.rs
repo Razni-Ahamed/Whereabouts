@@ -172,6 +172,8 @@ pub enum RuleAction {
     List,
     /// `--block-app PATH`
     BlockApp(PathBuf),
+    /// `--block-service NAME`
+    BlockService(String),
     /// `--block-domain NAME [--for PATH]`
     BlockDomain(String, Option<PathBuf>),
     /// `--block-ip IP [--for PATH]`
@@ -203,9 +205,10 @@ fn full_path(path: &Path) -> Result<String, String> {
         .map_err(|_| String::from("the program path is not valid text"))
 }
 
-fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
+/// What a rule command asks the service.
+fn rule_request(action: RuleAction) -> Result<Request, String> {
     let program = |path: Option<PathBuf>| path.as_deref().map(full_path).transpose();
-    let request = match action {
+    Ok(match action {
         RuleAction::List => Request::ListRules {},
         RuleAction::BlockApp(path) => Request::AddRule {
             rule: RuleSpec::App {
@@ -224,10 +227,29 @@ fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
                 app: program(app)?,
             },
         },
+        RuleAction::BlockService(name) => Request::AddRule {
+            rule: RuleSpec::Service { name },
+        },
         RuleAction::Unblock(id) => Request::RemoveRule { id },
         RuleAction::Pause(paused) => Request::SetBlockingPaused { paused },
-    };
+    })
+}
+
+fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
+    let request = rule_request(action)?;
     let mut client = Client::connect(name).map_err(|problem| explain(&problem))?;
+    // What blocking a service may break is said first; the command line has
+    // no confirmation.
+    if let Request::AddRule {
+        rule: RuleSpec::Service { name },
+    } = &request
+        && let Response::ServicePlan { warnings, .. } =
+            ask(&mut client, &Request::ServicePlan { name: name.clone() })?
+    {
+        for warning in warnings {
+            println!("Warning: {}", display_safe(&warning));
+        }
+    }
     let mut response = ask(&mut client, &request)?;
     if let Response::RuleAdded { id, already } = response {
         if already {
@@ -256,33 +278,46 @@ fn print_rules(rules: &[RuleView], paused: bool) {
     }
     println!("{:>5}  {:<8} {:<40} FOR", "ID", "KIND", "BLOCKS");
     for rule in rules {
-        let for_app = |app: &Option<String>| {
-            app.as_deref()
-                .map_or_else(|| String::from("every app"), display_safe)
-        };
-        let (kind, blocks, app) = match &rule.rule {
-            RuleSpec::App { path } => ("app", String::from("all connections"), display_safe(path)),
-            RuleSpec::Domain { name, app } => (
-                "domain",
-                format!(
-                    "{} ({} addresses now)",
-                    display_safe(name),
-                    rule.blocked_addresses
-                ),
-                for_app(app),
-            ),
-            RuleSpec::Address { ip, app } => ("address", ip.to_string(), for_app(app)),
-            RuleSpec::Service { name } => (
-                "service",
-                display_safe(rule.label.as_deref().unwrap_or(name)),
-                String::from("every app"),
-            ),
-        };
+        let (kind, blocks, app) = rule_columns(rule);
         println!(
             "{:>5}  {kind:<8} {:<40} {app}",
             rule.id,
             truncate(&blocks, 40)
         );
+    }
+}
+
+/// A rule's KIND, BLOCKS and FOR columns.
+fn rule_columns(rule: &RuleView) -> (&'static str, String, String) {
+    let for_app = |app: &Option<String>| {
+        app.as_deref()
+            .map_or_else(|| String::from("every app"), display_safe)
+    };
+    match &rule.rule {
+        RuleSpec::App { path } => ("app", String::from("all connections"), display_safe(path)),
+        RuleSpec::Domain { name, app } => (
+            "domain",
+            format!(
+                "{} ({} addresses now)",
+                display_safe(name),
+                rule.blocked_addresses
+            ),
+            for_app(app),
+        ),
+        RuleSpec::Address { ip, app } => ("address", ip.to_string(), for_app(app)),
+        RuleSpec::Service { name } => (
+            "service",
+            format!(
+                "{}{}",
+                display_safe(rule.label.as_deref().unwrap_or(name)),
+                if rule.lifted.is_some() {
+                    " (lifted)"
+                } else {
+                    ""
+                }
+            ),
+            String::from("every app"),
+        ),
     }
 }
 
@@ -426,6 +461,41 @@ mod tests {
         assert_eq!(uptime(0), "0m 00s");
         assert_eq!(uptime(187), "3m 07s");
         assert_eq!(uptime(7500), "2h 05m");
+    }
+
+    #[test]
+    fn service_rules_are_asked_for_and_listed() {
+        let name = String::from("@windows-update");
+        assert_eq!(
+            rule_request(RuleAction::BlockService(name.clone())).unwrap(),
+            Request::AddRule {
+                rule: RuleSpec::Service { name: name.clone() }
+            }
+        );
+        let mut rule = RuleView {
+            id: 4,
+            rule: RuleSpec::Service { name },
+            created_secs: 0,
+            blocked_addresses: 0,
+            label: Some(String::from("Windows Update and its helpers")),
+            lifted: None,
+        };
+        assert_eq!(
+            rule_columns(&rule),
+            (
+                "service",
+                String::from("Windows Update and its helpers"),
+                String::from("every app")
+            )
+        );
+        rule.lifted = Some(String::from("why"));
+        assert_eq!(
+            rule_columns(&rule).1,
+            "Windows Update and its helpers (lifted)"
+        );
+        rule.label = None;
+        rule.lifted = None;
+        assert_eq!(rule_columns(&rule).1, "@windows-update");
     }
 
     #[test]

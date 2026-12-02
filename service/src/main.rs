@@ -62,6 +62,10 @@ other programs cannot lift your blocks; or use the Whereabouts app):
   --block-domain <NAME>
                        Block a domain and its subdomains (by the addresses
                        Windows' DNS service confirms for it)
+  --block-service <NAME>
+                       Block a Windows service that runs in svchost, by its
+                       key (e.g. DiagTrack), or @windows-update for Windows
+                       Update and its helpers
   --block-ip <IP>      Block one remote address
   --for <PATH>         With --block-domain or --block-ip: only for this
                        program (default: every program)
@@ -209,6 +213,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--block-domain" => {
                 let value = iter.next().ok_or("--block-domain needs a domain name")?;
                 set_rules(&mut rules, RuleAction::BlockDomain(value.clone(), None))?;
+            }
+            "--block-service" => {
+                let value = iter.next().ok_or("--block-service needs a service name")?;
+                set_rules(&mut rules, RuleAction::BlockService(value.clone()))?;
             }
             "--block-ip" => {
                 let value = iter.next().ok_or("--block-ip needs an address")?;
@@ -463,6 +471,20 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["--delete-all", "--yes"])),
             Ok(Command::DeleteAll { confirmed: true })
+        );
+    }
+
+    #[test]
+    fn parses_the_block_service_command() {
+        assert_eq!(
+            parse_args(&args(&["--block-service", "wuauserv"])),
+            Ok(Command::Rules(RuleAction::BlockService(String::from(
+                "wuauserv"
+            ))))
+        );
+        assert_eq!(
+            parse_args(&args(&["--block-service"])),
+            Err(String::from("--block-service needs a service name"))
         );
     }
 
