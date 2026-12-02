@@ -319,6 +319,19 @@ pub mod tests {
         }
     }
 
+    /// Services a test changes while a blocker uses them.
+    impl ServiceSource for std::sync::Mutex<Fake> {
+        fn running(&self) -> io::Result<Vec<RunningService>> {
+            self.lock().unwrap().running()
+        }
+        fn config(&self, key: &str) -> io::Result<Option<ServiceConfig>> {
+            self.lock().unwrap().config(key)
+        }
+        fn sid(&self, key: &str) -> io::Result<String> {
+            self.lock().unwrap().sid(key)
+        }
+    }
+
     fn refusal(name: &str, fake: &Fake) -> String {
         plan(name, fake).expect_err(name)
     }

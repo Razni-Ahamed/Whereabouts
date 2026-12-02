@@ -354,7 +354,13 @@ pub fn run_engine(options: &Options) -> Result<(), String> {
         if reading.duration_since(services_checked) >= SERVICE_CHECK {
             services_checked = reading;
             if names.needs_services(reading) {
-                names.read_services(running_services, reading);
+                let list = running_services();
+                if let Ok(list) = &list {
+                    for message in blocking.recheck_services(list, SystemTime::now()) {
+                        report!("blocking: {message}");
+                    }
+                }
+                names.read_services(|| list, reading);
                 let took = reading.elapsed();
                 if took > SLOW_SERVICE_READ {
                     report!("reading Windows' list of services took {took:?}");
