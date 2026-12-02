@@ -162,7 +162,7 @@ How it is implemented (`win-capture::identity`, verified on Windows 11, 2026-11-
 | Someone who can write to an app's folder could swap its file after it was checked, or between the hash and the signature check. | Each check opens the file once with sharing that blocks writes, renames and deletes, and does everything through that handle. Every process instance is checked on its own and its result is stored with it, not looked up by path. File IDs and timestamps are not trusted: they can be set back by a program with write access. |
 
 Known hard cases (documented, handled best-effort):
-- **`svchost.exe`** hosts many Windows services in one process. Where possible we resolve the owning service name; otherwise we show “Windows service host”.
+- **`svchost.exe`** runs Windows services, often several in one process. Windows' list of running services says which ones run in each svchost process, so a connection shows its service (“Windows Update”), or “One of 5: …” when the process has several, or “Windows service” when Windows couldn't tell; nothing is guessed. Only the real `System32\svchost.exe` gets names. The list is read when a svchost process has no name yet (at most every 5 s) and every 60 s; names are shown live, not saved. All of svchost shares one behaviour profile.
 - **Short-lived processes** may exit before we look them up; we cache process info at process-start time (ETW process events).
 - **Code injection** (malware running inside a trusted process) will be attributed to the host process. This is a stated limitation.
 

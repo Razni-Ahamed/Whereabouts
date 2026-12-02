@@ -4,6 +4,10 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- **The Windows service behind svchost.** Much of Windows' own traffic goes out through one program, `svchost`, which runs other Windows services. Each of its connections now says which service made it ("Windows Update", "DNS Client"), in the app, its search and `--status`. If several services share a process, it lists them; if Windows can't tell, it says "Windows service".
+
 ## [0.4.1] - 2026-11-29
 
 Fixes from using 0.4.0 on a real PC. Details in the [release notes](docs/releases/v0.4.1.md).

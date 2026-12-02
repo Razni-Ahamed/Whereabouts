@@ -6,6 +6,7 @@ import type {
   AlertView,
   AppTotals,
   FlowView,
+  ServiceName,
   GoesAnywhereChoice,
   ListsView,
   Live,
@@ -77,7 +78,10 @@ const SEEDS: Seed[] = [
   { pid: 6104, app: 'Discord.exe', publisher: 'Discord Inc.', domain: 'sentry.io', trust: 'guessed', owner: 'Sentry · diagnostics', country: 'US', remote: '34.120.195.249:443', sent: 31_000, received: 4_100, rate: 0.05 },
   { pid: 3388, app: 'steam.exe', publisher: 'Valve Corp.', domain: 'cache8-sin1.steamcontent.com', owner: 'Valve Corporation', country: 'SG', remote: '103.10.124.98:443', sent: 640_000, received: 210_000_000, rate: 1.1 },
   { pid: 4410, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', protocol: 'UDP', domain: null, owner: 'local network', country: null, remote: '192.168.1.1:53', sent: 38_000, received: 91_000, rate: 0.1 },
-  { pid: 4410, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', domain: 'settings-win.data.microsoft.com', owner: 'Microsoft · diagnostics', country: 'US', remote: '20.42.65.85:443', sent: 210_000, received: 52_000, rate: 0.1 },
+  { pid: 4412, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', domain: 'settings-win.data.microsoft.com', owner: 'Microsoft · diagnostics', country: 'US', remote: '20.42.65.85:443', sent: 210_000, received: 52_000, rate: 0.1 },
+  { pid: 4414, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', domain: 'download.windowsupdate.com', owner: 'Microsoft Corporation', country: 'US', remote: '23.45.12.7:443', sent: 96_000, received: 41_000_000, rate: 0.4 },
+  { pid: 4416, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', domain: null, owner: 'Microsoft Corporation', country: 'US', remote: '20.54.37.64:443', sent: 9_000, received: 7_000, rate: 0.02 },
+  { pid: 4418, app: 'svchost.exe', publisher: 'Microsoft Windows Publisher', domain: null, owner: 'Microsoft Corporation', country: 'IE', remote: '20.82.210.154:443', sent: 4_000, received: 3_000, rate: 0.02 },
   { pid: 9921, app: 'updater.exe', publisher: 'UNSIGNED', domain: 'cdn.freeware-updates.net', trust: 'app_reported', owner: 'DigitalOcean, LLC', country: 'DE', remote: '164.92.137.55:443', sent: 2_400, received: 1_900_000, rate: 0.05, comes: true },
   { pid: 2216, app: 'Code.exe', publisher: 'Microsoft Corporation', domain: 'marketplace.visualstudio.com', owner: 'Microsoft Corporation', country: 'US', remote: '13.107.6.175:443', sent: 120_000, received: 3_400_000, rate: 0.2 },
   { pid: 2216, app: 'Code.exe', publisher: 'Microsoft Corporation', domain: 'dc.services.visualstudio.com', owner: 'Microsoft · diagnostics', country: 'US', remote: '20.189.173.5:443', sent: 66_000, received: 8_000, rate: 0.05 },
@@ -88,6 +92,18 @@ const SEEDS: Seed[] = [
   { pid: 8124, app: 'chrome.exe', publisher: 'Google LLC', domain: 'metrics.shop.example', via: 'shop.example.sc.omtrdc.net', owner: 'Adobe · analytics', country: 'US', remote: '63.140.38.12:443', sent: 12_400, received: 3_100, rate: 0.05, comes: true },
   { pid: 8124, app: 'chrome.exe', publisher: 'Google LLC', domain: 'news.lk', owner: 'Sri Lanka Telecom PLC', country: 'LK', remote: '222.165.164.34:443', sent: 34_000, received: 2_100_000, rate: 0.2, comes: true },
 ];
+
+/** Demo services by process, as Windows would list them. */
+const SERVICES: Record<number, ServiceName[]> = {
+  4410: [{ key: 'Dnscache', name: 'DNS Client' }],
+  4412: [{ key: 'DiagTrack', name: 'Connected User Experiences and Telemetry' }],
+  4414: [{ key: 'wuauserv', name: 'Windows Update' }],
+  4416: [
+    { key: 'PlugPlay', name: 'Plug and Play' },
+    { key: 'Power', name: 'Power' },
+    { key: 'DcomLaunch', name: 'DCOM Server Process Launcher' },
+  ],
+};
 
 const started = Date.now() - 3 * 3600 * 1000 - 17 * 60 * 1000;
 
@@ -118,6 +134,8 @@ export function demoLive(): Live {
     bytes_sent: Math.round(s.sent + grown(i) * s.rate * 9_000),
     bytes_received: Math.round(s.received + grown(i + 3) * s.rate * 42_000),
     active: i % 7 !== 6,
+    is_svchost: s.app === 'svchost.exe',
+    services: SERVICES[s.pid] ?? [],
   }))
     .filter((_, i) => !SEEDS[i]!.comes || Math.sin(elapsed / 9 + i) > 0)
     .sort((a, b) => b.bytes_sent + b.bytes_received - (a.bytes_sent + a.bytes_received));

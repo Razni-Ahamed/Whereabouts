@@ -5,6 +5,7 @@
   import Trust from './Trust.svelte';
   import { appLabel, bytes, countryName, ownerParts } from '../format';
   import { appKey } from '../apps';
+  import { serviceLabel } from '../services';
   import { isTracking } from '../state.svelte';
   import type { FlowView } from '../types';
 
@@ -42,12 +43,16 @@
        (a closed flow and a newer one to the same place). -->
   {#each flows as flow, i (i)}
     {@const owner = ownerParts(flow.owner)}
+    {@const service = serviceLabel(flow)}
     <div class="row" role="row" class:noapp={!showApp} class:closed={!flow.active}>
       {#if showApp}
         <button class="app" type="button" onclick={() => onpickapp?.(appKey(flow.app, flow.path))} title="PID {flow.pid}">
           <AppAvatar app={flow.app} size={30} />
           <span class="stack">
             <span class="name">{appLabel(flow.app)}</span>
+            {#if service}
+              <span class="minor service" title={service.title}>{service.text}</span>
+            {/if}
             <span class="minor">
               {flow.publisher === '-' ? 'no program file' : flow.publisher}
             </span>
@@ -67,6 +72,9 @@
           {flow.domain ?? flow.remote}
           <Trust kind="domain" trust={flow.domain_trust} />
         </span>
+        {#if service && !showApp}
+          <span class="minor service" title={service.title}>{service.text}</span>
+        {/if}
         {#if flow.web_content && !showApp}
           <span class="minor web" title="Fetched by the web pages this app shows in its window (Microsoft Edge WebView2)">
             web content
@@ -170,6 +178,9 @@
   }
   .web {
     color: var(--info);
+  }
+  .minor.service {
+    color: var(--text);
   }
   .minor {
     font-size: 11.5px;

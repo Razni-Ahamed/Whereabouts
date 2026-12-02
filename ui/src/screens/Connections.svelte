@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { matchesService } from '../lib/services';
   import { Search } from '@lucide/svelte';
   import FlowTable from '../lib/components/FlowTable.svelte';
   import { countryName } from '../lib/format';
@@ -25,6 +26,7 @@
       (f) =>
         test(f) &&
         (!q ||
+          matchesService(f, q) ||
           [f.app, f.domain, f.owner, f.remote, f.country, countryName(f.country), f.publisher]
             .filter(Boolean)
             .some((v) => String(v).toLowerCase().includes(q))),

@@ -36,6 +36,12 @@ export interface ListsView {
 
 export type DomainTrust = 'verified' | 'app_reported' | 'guessed';
 
+/** A Windows service: its key (`wuauserv`) and its name ("Windows Update"). */
+export interface ServiceName {
+  key: string;
+  name: string;
+}
+
 export interface FlowView {
   pid: number;
   app: string;
@@ -56,6 +62,10 @@ export interface FlowView {
   active: boolean;
   /** Made by the app's web content (its WebView2); app, path and publisher are the app's. */
   web_content?: boolean;
+  /** Made by Windows' own svchost, which runs other Windows services. */
+  is_svchost?: boolean;
+  /** For svchost: the services in its process; empty when Windows couldn't tell. */
+  services?: ServiceName[];
 }
 
 /** Saved totals for one program file (told apart by its path). */
