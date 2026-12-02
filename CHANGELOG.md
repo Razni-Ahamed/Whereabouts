@@ -7,6 +7,15 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 ### Added
 
 - **The Windows service behind svchost.** Much of Windows' own traffic goes out through one program, `svchost`, which runs other Windows services. Each of its connections now says which service made it ("Windows Update", "DNS Client"), in the app, its search and `--status`. If several services share a process, it lists them; if Windows can't tell, it says "Windows service".
+- **Block a Windows service.** A single service inside `svchost` can be blocked from its connection's **Block** menu or with `--block-service`, and one button blocks Windows Update with its four helpers. Windows first lists every service that will be blocked and what may stop working. Services that keep the computer online and safe are never blocked, and a block that would hit one later (Windows can move services between processes) is lifted, with a note, until it is safe again. Connections a service makes on behalf of a program or person may still get through.
+
+### Changed
+
+- The saved data moves to schema version 6 for service rules, keeping every rule and its number. Older versions of Whereabouts can't open it afterwards.
+
+### Security
+
+- `curve25519-dalek` updated to 5.1.0 (RUSTSEC-2026-0620); it is used to check the signatures of list updates.
 
 ## [0.4.1] - 2026-11-29
 

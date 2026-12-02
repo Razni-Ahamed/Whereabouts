@@ -237,6 +237,21 @@ Implementation notes (v0.2, N1 blocking core, 2026-11-17):
 | Each filter carries its rule as JSON in its provider data | The list of blocks can be read from WFP itself, even without the database. |
 | Tests use a **separate WFP provider and sublayer** and a copy of curl | A failing test can never block real programs or delete real rules. Live-tested 2026-11-17: block/unblock a program, per-program address blocks, guard refusals. |
 
+Implementation notes (blocking Windows services, 2026-12-02; design: `docs/superpowers/specs/2026-12-02-windows-services-design.md`):
+
+| Decision | Reason |
+|---|---|
+| A service block matches **svchost's path and the service's own security ID** (`S-1-5-80-…`, `FWPM_CONDITION_ALE_USER_ID`), at the same four layers as an app block, leaving loopback alone | It follows the service, not a process number, so it holds after a restart. Windows Firewall limits rules to services the same way. Live-tested on GitHub's machine: Windows Time was cut off, everything else stayed online. |
+| Service blocks live in a **second sublayer** | Our "never block svchost" allows have the highest weight in the first; a block in any sublayer stands even if another allows. |
+| A connection a service makes **on behalf of someone else** may not be blocked | Its token then isn't the service's. Measured: a blocked BITS still downloaded for the user who asked. Every confirmation says so. |
+| **Never blocked:** name lookup and network, joining networks, VPN, firewall and security, and core Windows services (`NEEDED_SERVICES` in `guard.rs`). **Warned about:** update, time, Microsoft account, licence and Remote Desktop services | The user chose to allow blocking Windows Update with a warning. |
+| Refused when a needed service **shares the process**, or when the service is stopped and a needed one of its svchost group shares a process; also when it has no ID, or doesn't run in svchost | The block is on the whole process. |
+| With each new list of services (within 5 s of a new svchost process, else every 60 s) the rules are **checked again**: an unsafe one is lifted and shown as "Lifted for now", and returns when safe. At start-up the check comes before anything is blocked | Windows can move services between processes. |
+| `@windows-update` is **one rule** for `wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `BITS` and `DoSvc`, all or nothing; a service not on the computer is skipped | They share the work of updating. No text may say it stops all updates: that is not tested. |
+| If Windows' list of services can't be read, existing service blocks stay and none are added | Whether a new one would be safe is not known. |
+| `ServicePlan` (reading, open to every allowed client) says what a block would do, for the confirmation; `AddRule` checks everything again | What a dialog showed is never trusted. |
+| Rules are in schema v6 (`service` column); rule IDs are kept | SQLite can't change a table's checks, so the rules move to a new table in one transaction. |
+
 Implementation notes (v0.2, N2 saved rules and block commands, 2026-11-17):
 
 | Decision | Reason |
