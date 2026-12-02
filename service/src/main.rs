@@ -22,6 +22,7 @@ mod profiles;
 mod server;
 mod service_mode;
 mod service_names;
+mod service_rules;
 mod storage;
 mod updates;
 

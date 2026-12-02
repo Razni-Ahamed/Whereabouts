@@ -38,7 +38,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows::core::GUID;
 
-pub use guard::Refusal;
+pub use guard::{Refusal, check_service, service_warning};
 pub use wfp::dns_servers;
 use wfp::{Engine, FilterSpec, Scope};
 
@@ -586,10 +586,11 @@ pub fn check_guard(block: &Block) -> Result<(), Refusal> {
     if let Some(path) = program {
         guard::check_program(path, &system_root)?;
     }
-    if let Block::Address { ip, .. } = block {
-        guard::check_address(*ip, &dns_servers())?;
+    match block {
+        Block::Address { ip, .. } => guard::check_address(*ip, &dns_servers()),
+        Block::Service { key } => guard::check_service(key),
+        Block::App { .. } => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

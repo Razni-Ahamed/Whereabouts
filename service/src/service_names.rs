@@ -23,6 +23,15 @@ const REFRESH: Duration = Duration::from_secs(60);
 /// Most characters of a service's name or key.
 const MAX_TEXT: usize = 256;
 
+/// A service as people see it: safe to show and bounded.
+pub fn service_name(key: &str, display: &str) -> ServiceName {
+    let name = if display.is_empty() { key } else { display };
+    ServiceName {
+        key: truncate(key, MAX_TEXT),
+        name: truncate(&friendly_name(name), MAX_TEXT),
+    }
+}
+
 /// The services of each process, as last read.
 #[derive(Debug, Default)]
 pub struct ServiceNames {
@@ -59,18 +68,10 @@ impl ServiceNames {
         };
         self.by_pid.clear();
         for service in list {
-            let name = if service.display.is_empty() {
-                &service.key
-            } else {
-                &service.display
-            };
             self.by_pid
                 .entry(service.pid)
                 .or_default()
-                .push(ServiceName {
-                    name: truncate(&friendly_name(name), MAX_TEXT),
-                    key: truncate(&service.key, MAX_TEXT),
-                });
+                .push(service_name(&service.key, &service.display));
         }
         for services in self.by_pid.values_mut() {
             services.sort_by(|a, b| a.name.cmp(&b.name));
