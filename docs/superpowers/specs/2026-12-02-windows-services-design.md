@@ -22,7 +22,8 @@ A LinkedIn commenter asked whether we name the service inside. We don't, althoug
 2. Block one service and unblock it again, from the app and the command line.
 3. Keep the PC online: refuse to block services Windows needs.
 4. Warn before blocking update services (user decided: allow blocking Windows Update, with a warning).
-5. Correct the design spec line that claims this already exists.
+5. One button that blocks Windows Update together with its helpers (user decided).
+6. Correct the design spec line that claims this already exists.
 
 **Non-goals**
 - Learning each service separately. All of svchost keeps one behaviour profile.
@@ -57,6 +58,8 @@ Two ways of finding the name were also compared. Matching by process number was 
 | Running svchost services with their own security ID | 92 of 103 (the other 11 are per-user services) |
 | Windows Firewall rules limited to one service | 182 |
 | Reading the service list | needs no administrator rights |
+| Update services (`wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `BITS`, `DoSvc`) | all have a security ID; some stop and start by themselves (`DoSvc` was stopped when checked) |
+| PCs with less than about 3.5 GB of memory | Windows puts services with the same `-k` group in one process: `wuauserv` with `iphlpsvc`, `RasMan` and others, `DoSvc` with the group `Dnscache` uses |
 
 Not yet tested: an actual block of a svchost service. **Part 2 starts with that test.** Microsoft's documentation shows filters that match a user or service security ID. It doesn't describe the svchost case directly.
 
@@ -97,7 +100,8 @@ Windows service                    (Windows couldn't tell)
 **Problem 2: shared processes.** If several services share a process, a block on one blocks them all.
 - Before blocking, look up who shares the process. If any of them is on the never-block list, refuse and say which.
 - Otherwise, the confirmation lists every service that will be blocked.
-- Windows can change the grouping later. So check again on each 60-second refresh and at service start. If a block would now hit a never-block service, **lift it and say so** (a note and a mark on the rule). Saved rules stay; they are only not applied.
+- **A stopped service** can be blocked too (Windows Update and its helpers stop and start by themselves). Its settings show its group and security ID. Refuse it if a never-block service of the same `-k` group is sharing a process now, because the two could end up together. On most PCs with enough memory each service gets its own process, so this rarely applies.
+- Windows can change the grouping later. So check again on each 60-second refresh, when a blocked service starts (the list is re-read within 5 seconds of its process appearing), and at Whereabouts' own start. If a block would now hit a never-block service, **lift it and say so** (a note and a mark on the rule). Saved rules stay; they are only not applied.
 
 **Never-block list** (by service key; refused before anything is saved):
 
@@ -118,21 +122,29 @@ Windows service                    (Windows couldn't tell)
 | `wlidsvc`, `TokenBroker`, `LicenseManager` | Microsoft account sign-in, store apps or licences may stop working |
 | `TermService` | Remote Desktop to this PC may stop working |
 
+**One button for updates** (user decided): "Windows Update and its helpers" blocks `wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `BITS` and `DoSvc`.
+- It is **one rule**, shown as one row and unblocked in one click. It is saved as `RuleSpec::Service { name: "@windows-update" }`. Real service keys can't start with `@`, so the two can't clash.
+- All or nothing: if one of the five can't be blocked, none is, and the message says which and why. A service that isn't on this PC is skipped.
+- The warning adds: `BITS` and `DoSvc` also download for other programs, such as Microsoft Store apps, so those downloads may stop too.
+- Blocking single services stays possible. If the button's rule and a single rule cover the same service, removing one keeps the other's block.
+- Offered on any of the five services' rows and on the Rules screen.
+
 Any other service gets the normal confirmation. Services without their own security ID (type "none") can't be blocked. The menu says so, because such a filter would silently do nothing.
 
 **Rules**
-- `RuleSpec::Service { name }`, where `name` is the key. It must be a running svchost service now; a stopped one is refused, because we couldn't check who it shares with.
+- `RuleSpec::Service { name }`, where `name` is the key. It must be a service whose settings say it runs in svchost, or the built-in `@windows-update`.
 - `RuleTarget::Service`, rule kind `service`. The rules table has a fixed list of kinds, so the database goes to **schema 6**: make a new table, copy the rules with their IDs, replace the old one, all in one transaction. History isn't touched. As with earlier versions, an older Whereabouts can't open an upgraded database.
 - The same protections as other rules: only the app (or an administrator) may change rules, at most 256 rules, Undo, pause and resume, Windows' own confirmation box.
 
 **App and command line**
 - The Block menu on a svchost row offers "Everything Windows Update connects to". Options to block svchost itself stay refused.
 - Rules shows the service name, with the key in the tooltip.
-- `--block-service <key>`; `--rules` lists them.
+- `--block-service <key>` (also `@windows-update`); `--rules` lists them.
 
 **Known limits** (go in the release notes)
 - A service can act for a user (borrow their identity) while connecting. Then its own security ID may not match. Test what happens.
-- A service can hand its work to another service.
+- A service can hand its work to another service. The button covers the five we know of; we haven't tested how completely it stops updates, so the release notes must not say "stops all updates".
+- On PCs with little memory, some services, including Windows Update, may not be blockable.
 - Malware with administrator rights can add a service of its own or remove our blocks. Whereabouts can't stop that today either.
 
 ## 7. Order of work
@@ -148,7 +160,7 @@ Any other service gets the normal confirmation. Services without their own secur
 5. Gate test and the new filter type, with its own sublayer.
 6. Never-block list, warning list and shared-process check, with tests for each group.
 7. Schema 6 with upgrade tests from versions 1 to 5.
-8. Rule messages, command line, Rules screen, Block menu, confirmations.
+8. Rule messages, command line, Rules screen, Block menu, confirmations, and the update button.
 9. Re-check every 60 seconds and at start, with a test that a block is lifted when a never-block service joins the process.
 10. Docs: CHANGELOG, PRIVACY.md if anything changes (nothing should), release notes.
 
