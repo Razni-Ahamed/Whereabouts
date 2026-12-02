@@ -647,6 +647,18 @@ impl DomainTrust {
     }
 }
 
+/// Most services listed for one connection.
+pub const MAX_SERVICES_PER_FLOW: usize = 32;
+
+/// A Windows service: what Windows calls it, and what people do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceName {
+    /// Its key, e.g. `wuauserv`.
+    pub key: String,
+    /// Its name, e.g. "Windows Update".
+    pub name: String,
+}
+
 /// One flow, ready to display.
 ///
 /// Trust levels are separate fields rather than markers in the text, so a
