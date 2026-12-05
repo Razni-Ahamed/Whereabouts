@@ -38,7 +38,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows::core::GUID;
 
-pub use guard::Refusal;
+pub use guard::{NEEDED_SERVICES, Refusal, check_service, service_warning};
 pub use wfp::dns_servers;
 use wfp::{Engine, FilterSpec, Scope};
 
@@ -46,6 +46,7 @@ use wfp::{Engine, FilterSpec, Scope};
 const WHEREABOUTS: Scope = Scope {
     provider: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a301),
     sublayer: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a302),
+    services: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a303),
     name: "Whereabouts",
 };
 
@@ -53,6 +54,7 @@ const WHEREABOUTS: Scope = Scope {
 const TESTS: Scope = Scope {
     provider: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a3f1),
     sublayer: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a3f2),
+    services: GUID::from_u128(0x5a1f_0c2e_7d3b_4e8a_9b61_2f4c_8d0e_a3f3),
     name: "Whereabouts (tests)",
 };
 
@@ -93,6 +95,11 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "is_zero")]
         learned: u64,
     },
+    /// Every connection of one Windows service that runs in svchost.
+    Service {
+        /// The service's key, in lower case, e.g. `wuauserv`.
+        key: String,
+    },
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -130,13 +137,20 @@ impl Block {
         }
     }
 
+    /// Blocks every connection of the Windows service `key`.
+    pub fn service(key: &str) -> Self {
+        Self::Service {
+            key: key.to_lowercase(),
+        }
+    }
+
     /// The WFP layers (IPv4, IPv6) this rule needs a filter in. A whole
     /// program is also refused incoming connections: a blocked torrent
     /// client could otherwise keep trading with peers that connect to it
     /// (Windows Firewall usually allows that when the app is installed).
     fn layers(&self) -> Vec<GUID> {
         match self {
-            Self::App { .. } => ALL_LAYERS.to_vec(),
+            Self::App { .. } | Self::Service { .. } => ALL_LAYERS.to_vec(),
             Self::Address { ip, .. } if ip.is_ipv4() => vec![FWPM_LAYER_ALE_AUTH_CONNECT_V4],
             Self::Address { .. } => vec![FWPM_LAYER_ALE_AUTH_CONNECT_V6],
         }
@@ -156,6 +170,7 @@ impl Block {
                 ip, app: Some(app), ..
             } => format!("{} → {ip}", name(app)),
             Self::Address { ip, app: None, .. } => format!("every app → {ip}"),
+            Self::Service { key } => format!("service {key} (all connections)"),
         }
     }
 }
@@ -240,6 +255,7 @@ fn filter_key(scope: &Scope, block: &Block, layer: GUID) -> GUID {
                 .map(|p| p.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         ),
+        Block::Service { key } => format!("service|{}", key.to_lowercase()),
     };
     let digest = Sha256::new()
         .chain_update(b"whereabouts-filter-v1|")
@@ -332,14 +348,47 @@ impl Firewall {
                 Block::App { path } => path
                     .file_name()
                     .map(|name| name.to_string_lossy().to_lowercase()),
-                Block::Address { .. } => None,
+                Block::Address { .. } | Block::Service { .. } => None,
             })
             .collect();
         webview2::sync(self.webview2_key, &wanted)
     }
 
+    /// Blocks every connection, in and out, of the Windows service `key`
+    /// (which runs in svchost), whose ID is `sid`. Connections inside this
+    /// computer are left alone. Blocking it again is not an error.
+    pub fn block_service(&self, key: &str, sid: &str) -> Result<(), BlockError> {
+        let block = Block::service(key);
+        check_guard(&block).map_err(BlockError::Refused)?;
+        let data = serde_json::to_vec(&block).map_err(io::Error::other)?;
+        let name = format!("Whereabouts: block {}", block.describe());
+        let svchost = system32().join("svchost.exe");
+        self.engine.transaction(|| {
+            for layer in block.layers() {
+                self.engine.add_filter(
+                    &self.scope,
+                    &FilterSpec {
+                        key: filter_key(&self.scope, &block, layer),
+                        layer,
+                        name: &name,
+                        description: "Added by Whereabouts at the user's request.",
+                        data: &data,
+                        app: Some(&svchost),
+                        remote: None,
+                        except_loopback: true,
+                        permit: false,
+                        service_sid: Some(sid),
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Adds `block`, after checking the guard-list. Blocking something
-    /// already blocked is not an error.
+    /// already blocked is not an error. (Services: see
+    /// [`Firewall::block_service`].)
     pub fn block(&self, block: &Block) -> Result<(), BlockError> {
         check_guard(block).map_err(BlockError::Refused)?;
         let data = serde_json::to_vec(block).map_err(io::Error::other)?;
@@ -348,6 +397,12 @@ impl Firewall {
         let (app, remote) = match block {
             Block::App { path } => (Some(path.as_path()), None),
             Block::Address { ip, app, .. } => (app.as_deref(), Some(*ip)),
+            Block::Service { .. } => {
+                return Err(BlockError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a service is blocked by its ID",
+                )));
+            }
         };
         self.engine.transaction(|| {
             for layer in block.layers() {
@@ -367,6 +422,7 @@ impl Firewall {
                         // keep their keys and conditions unchanged.)
                         except_loopback: is_incoming(layer),
                         permit: false,
+                        service_sid: None,
                     },
                 )?;
             }
@@ -466,11 +522,16 @@ const EXEMPT_PROGRAMS: [&str; 6] = [
     "spoolsv.exe",
 ];
 
+/// `%SystemRoot%\System32`.
+fn system32() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+}
+
 /// Adds (or keeps) the exemptions for core Windows programs.
 fn add_exemptions(engine: &Engine, scope: &Scope) -> io::Result<()> {
-    let system32 = std::env::var_os("SystemRoot")
-        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
-        .join("System32");
+    let system32 = system32();
     for program in EXEMPT_PROGRAMS {
         let path = system32.join(program);
         if !path.is_file() {
@@ -495,6 +556,7 @@ fn add_exemptions(engine: &Engine, scope: &Scope) -> io::Result<()> {
                     remote: None,
                     except_loopback: false,
                     permit: true,
+                    service_sid: None,
                 },
             )?;
         }
@@ -519,14 +581,16 @@ pub fn check_guard(block: &Block) -> Result<(), Refusal> {
     let program = match block {
         Block::App { path } => Some(path),
         Block::Address { app, .. } => app.as_ref(),
+        Block::Service { .. } => None,
     };
     if let Some(path) = program {
         guard::check_program(path, &system_root)?;
     }
-    if let Block::Address { ip, .. } = block {
-        guard::check_address(*ip, &dns_servers())?;
+    match block {
+        Block::Address { ip, .. } => guard::check_address(*ip, &dns_servers()),
+        Block::Service { key } => guard::check_service(key),
+        Block::App { .. } => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -707,6 +771,78 @@ mod tests {
         // as one, and "remove all" leaves it.
         let data = serde_json::json!({ "kind": "exempt", "path": "x" }).to_string();
         assert!(serde_json::from_str::<Block>(&data).is_err());
+    }
+
+    const SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+    #[test]
+    fn service_rules_have_their_own_keys() {
+        let layer = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        let service = Block::service("WuauServ");
+        assert_eq!(service, Block::service("wuauserv"), "keys ignore case");
+        assert_eq!(
+            service,
+            Block::Service {
+                key: String::from("wuauserv")
+            }
+        );
+        let key = filter_key(&WHEREABOUTS, &service, layer);
+        assert_ne!(key, filter_key(&WHEREABOUTS, &app("wuauserv"), layer));
+        assert_ne!(
+            key,
+            filter_key(&WHEREABOUTS, &Block::service("bits"), layer)
+        );
+        assert_ne!(key, filter_key(&TESTS, &service, layer));
+        assert_eq!(
+            service.layers(),
+            ALL_LAYERS.to_vec(),
+            "a service is blocked both ways"
+        );
+        let json = serde_json::to_vec(&service).unwrap();
+        assert_eq!(serde_json::from_slice::<Block>(&json).unwrap(), service);
+        assert_eq!(service.describe(), "service wuauserv (all connections)");
+    }
+
+    #[test]
+    fn service_filters_go_where_our_svchost_exemption_cannot_reach() {
+        let svchost = PathBuf::from(r"C:\Windows\System32\svchost.exe");
+        let spec = |service_sid| FilterSpec {
+            key: GUID::zeroed(),
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            name: "",
+            description: "",
+            data: b"",
+            app: Some(svchost.as_path()),
+            remote: None,
+            except_loopback: false,
+            permit: false,
+            service_sid,
+        };
+        for scope in [WHEREABOUTS, TESTS] {
+            assert_eq!(spec(None).sublayer(&scope), scope.sublayer);
+            assert_eq!(spec(Some(SID)).sublayer(&scope), scope.services);
+            assert_ne!(scope.sublayer, scope.services);
+        }
+        assert_ne!(WHEREABOUTS.services, TESTS.services);
+    }
+
+    #[test]
+    fn only_a_services_own_id_is_matched() {
+        assert_eq!(
+            wfp::service_descriptor(SID).unwrap(),
+            format!("O:LSD:(A;;CC;;;{SID})")
+        );
+        for bad in [
+            "",
+            "S-1-1-0",
+            "S-1-5-18",
+            "S-1-5-80-",
+            "S-1-5-80-1)(A;;CC;;;WD",
+            "S-1-5-80-1-x",
+            "s-1-5-80-1",
+        ] {
+            assert!(wfp::service_descriptor(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

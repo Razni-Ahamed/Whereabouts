@@ -1,9 +1,10 @@
 <script lang="ts">
   // Picks what to block for one connection. Windows then shows exactly what
   // will be blocked in its own dialog; nothing is blocked from here alone.
-  import { AppWindow, Globe, MapPin, Users, X } from '@lucide/svelte';
+  import { AppWindow, Cog, Globe, MapPin, Users, X } from '@lucide/svelte';
   import { appLabel } from '../format';
   import { portal } from '../portal';
+  import { UPDATE_RULE, serviceChoices } from '../services';
   import { appRule, remoteAddress, store } from '../state.svelte';
   import type { FlowView, RuleSpec } from '../types';
 
@@ -24,7 +25,17 @@
   const blockedApp = $derived(appRule(store.rules, flow.path));
 
   const choices = $derived.by(() => {
-    const list: Choice[] = [];
+    const list: Choice[] = serviceChoices(flow).map((service) => ({
+      icon: Cog,
+      title: service.title,
+      detail:
+        service.name === UPDATE_RULE
+          ? 'Five Windows services that find and download updates. You may miss security fixes.'
+          : 'This Windows service only. Windows lists any others that share its process first.',
+      rule: { kind: 'service', name: service.name },
+      what: service.name === UPDATE_RULE ? service.title : (flow.services?.find((s) => s.key === service.name)?.name ?? service.name),
+      warn: service.name === UPDATE_RULE,
+    }));
     // Rules for this program alone add nothing when it is blocked completely.
     const path = blockedApp ? null : flow.path;
     if (flow.domain && path) {

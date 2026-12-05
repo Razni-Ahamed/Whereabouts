@@ -33,7 +33,7 @@ pub use profiles::*;
 pub use reasons::{MAX_REASONS, REASON_VALUE_MAX_CHARS, Reason, Signal, cap_reasons};
 
 /// Version of the database layout this code writes.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Setting holding the highest blocking-rule ID ever given out.
 const RULE_ID_SETTING: &str = "rule_id_used";
@@ -291,7 +291,7 @@ impl Store {
             })?;
         match version {
             Some(version) if version > SCHEMA_VERSION => Err(StoreError::NewerSchema(version)),
-            Some(SCHEMA_VERSION) => self.add_dropped_reasons(),
+            Some(SCHEMA_VERSION) => Ok(()),
             Some(version) => {
                 // Older versions are upgraded step by step, keeping history:
                 // version 1 (Whereabouts 0.1) gets blocking rules, then
@@ -305,7 +305,14 @@ impl Store {
                 if version < 4 {
                     self.conn.execute_batch(SCHEMA_V4)?;
                 }
-                self.conn.execute_batch(SCHEMA_V5)?;
+                if version < 5 {
+                    self.conn.execute_batch(SCHEMA_V5)?;
+                } else {
+                    self.add_dropped_reasons()?;
+                }
+                // A failed step leaves its transaction open; closing the
+                // database (opening it failed) rolls it back.
+                self.conn.execute_batch(SCHEMA_V6)?;
                 Ok(())
             }
             None => {
@@ -314,6 +321,7 @@ impl Store {
                 self.conn.execute_batch(SCHEMA_V3)?;
                 self.conn.execute_batch(SCHEMA_V4)?;
                 self.conn.execute_batch(SCHEMA_V5)?;
+                self.conn.execute_batch(SCHEMA_V6)?;
                 Ok(())
             }
         }
@@ -619,13 +627,13 @@ impl Store {
     /// Saves a blocking rule and returns its ID. Saving a rule that already
     /// exists returns the existing rule's ID.
     pub fn add_rule(&mut self, target: &RuleTarget, now: SystemTime) -> Result<i64, StoreError> {
-        let (kind, app, domain, ip) = target.columns();
+        let (kind, app, domain, ip, service) = target.columns();
         let existing: Option<i64> = self
             .conn
             .query_row(
                 "SELECT id FROM rules WHERE kind = ?1 AND app_path IS ?2 AND domain IS ?3 \
-                 AND ip IS ?4",
-                params![kind, app, domain, ip],
+                 AND ip IS ?4 AND service IS ?5",
+                params![kind, app, domain, ip, service],
                 |row| row.get(0),
             )
             .map(Some)
@@ -651,9 +659,9 @@ impl Store {
         let id = highest.max(used) + 1;
         let transaction = self.conn.transaction()?;
         transaction.execute(
-            "INSERT INTO rules (id, kind, app_path, domain, ip, created) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, kind, app, domain, ip, unix_ms(now)],
+            "INSERT INTO rules (id, kind, app_path, domain, ip, service, created) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, kind, app, domain, ip, service, unix_ms(now)],
         )?;
         transaction.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) \
@@ -671,9 +679,9 @@ impl Store {
 
     /// All saved blocking rules, oldest first.
     pub fn rules(&self) -> Result<Vec<StoredRule>, StoreError> {
-        let mut query = self
-            .conn
-            .prepare("SELECT id, kind, app_path, domain, ip, created FROM rules ORDER BY id")?;
+        let mut query = self.conn.prepare(
+            "SELECT id, kind, app_path, domain, ip, service, created FROM rules ORDER BY id",
+        )?;
         let rows = query.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -681,16 +689,18 @@ impl Store {
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?;
         let mut rules = Vec::new();
         for row in rows {
-            let (id, kind, app, domain, ip, created) = row?;
-            let target = match (kind.as_str(), app, domain, ip) {
-                ("app", Some(path), None, None) => RuleTarget::App { path },
-                ("domain", app, Some(name), None) => RuleTarget::Domain { name, app },
-                ("address", app, None, Some(ip)) => match ip.parse() {
+            let (id, kind, app, domain, ip, service, created) = row?;
+            let target = match (kind.as_str(), app, domain, ip, service) {
+                ("app", Some(path), None, None, None) => RuleTarget::App { path },
+                ("domain", app, Some(name), None, None) => RuleTarget::Domain { name, app },
+                ("service", None, None, None, Some(name)) => RuleTarget::Service { name },
+                ("address", app, None, Some(ip), None) => match ip.parse() {
                     Ok(ip) => RuleTarget::Address { ip, app },
                     Err(_) => continue,
                 },
@@ -981,14 +991,30 @@ pub enum RuleTarget {
         /// The program's full path, or `None` for every program.
         app: Option<String>,
     },
+    /// Every connection of a Windows service, or of a named set of them.
+    Service {
+        /// The service's key in lower case (`wuauserv`), or a set's name
+        /// (`@windows-update`).
+        name: String,
+    },
 }
 
+/// A rule as saved: its kind, program, domain, address and service.
+type RuleColumns = (
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 impl RuleTarget {
-    fn columns(&self) -> (&'static str, Option<String>, Option<String>, Option<String>) {
+    fn columns(&self) -> RuleColumns {
         match self {
-            Self::App { path } => ("app", Some(path.clone()), None, None),
-            Self::Domain { name, app } => ("domain", app.clone(), Some(name.clone()), None),
-            Self::Address { ip, app } => ("address", app.clone(), None, Some(ip.to_string())),
+            Self::App { path } => ("app", Some(path.clone()), None, None, None),
+            Self::Domain { name, app } => ("domain", app.clone(), Some(name.clone()), None, None),
+            Self::Address { ip, app } => ("address", app.clone(), None, Some(ip.to_string()), None),
+            Self::Service { name } => ("service", None, None, None, Some(name.clone())),
         }
     }
 }
@@ -1169,6 +1195,34 @@ fn read_alert(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<StoredAlert>> 
         updated: row.get::<_, Option<i64>>(13)?.map(from_unix_ms),
     }))
 }
+
+/// Schema version 6 (Whereabouts 0.5): rules for Windows services. SQLite
+/// can't change a table's checks, so the rules move to a new table, with
+/// their IDs.
+const SCHEMA_V6: &str = "
+BEGIN;
+CREATE TABLE rules_v6 (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('app', 'domain', 'address', 'service')),
+    app_path TEXT,
+    domain TEXT,
+    ip TEXT,
+    service TEXT,
+    created INTEGER NOT NULL,
+    CHECK ((kind = 'app' AND app_path IS NOT NULL AND domain IS NULL AND ip IS NULL
+            AND service IS NULL)
+        OR (kind = 'domain' AND domain IS NOT NULL AND ip IS NULL AND service IS NULL)
+        OR (kind = 'address' AND ip IS NOT NULL AND domain IS NULL AND service IS NULL)
+        OR (kind = 'service' AND service IS NOT NULL AND app_path IS NULL AND domain IS NULL
+            AND ip IS NULL))
+) STRICT;
+INSERT INTO rules_v6 (id, kind, app_path, domain, ip, created)
+    SELECT id, kind, app_path, domain, ip, created FROM rules;
+DROP TABLE rules;
+ALTER TABLE rules_v6 RENAME TO rules;
+UPDATE meta SET value = '6' WHERE key = 'schema_version';
+COMMIT;
+";
 
 /// Schema version 5 (Whereabouts 0.3): alerts get reasons, and per-app
 /// behaviour profiles are stored.
@@ -1724,6 +1778,186 @@ mod tests {
     }
 
     #[test]
+    fn service_rules_are_saved_listed_and_removed() {
+        let path = temp_db("service-rules");
+        let mut store = Store::open(&path, &key(7)).unwrap();
+        let service = |name: &str| RuleTarget::Service {
+            name: name.to_owned(),
+        };
+        let one = store.add_rule(&service("bits"), at(1000)).unwrap();
+        let group = store
+            .add_rule(&service("@windows-update"), at(1001))
+            .unwrap();
+        assert_ne!(one, group);
+        assert_eq!(store.add_rule(&service("bits"), at(2000)).unwrap(), one);
+        drop(store);
+        let mut store = Store::open(&path, &key(7)).unwrap();
+        let rules = store.rules().unwrap();
+        assert_eq!(
+            rules
+                .iter()
+                .map(|r| (r.id, r.target.clone()))
+                .collect::<Vec<_>>(),
+            vec![(one, service("bits")), (group, service("@windows-update"))]
+        );
+        assert!(store.remove_rule(one).unwrap());
+        assert_eq!(store.rules().unwrap().len(), 1);
+        // A service rule holds nothing else.
+        assert!(
+            store
+                .conn
+                .execute(
+                    "INSERT INTO rules (kind, service, domain, created) \
+                     VALUES ('service', 'x', 'y.example', 1)",
+                    [],
+                )
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A database at schema `version`, with a flow and, from version 2,
+    /// three rules (IDs 4, 7 and 9) and, from version 4, an alert.
+    fn old_database(path: &Path, version: usize, schemas: &[&str]) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "key", key(5).sqlcipher_literal())
+            .unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;")
+            .unwrap();
+        for schema in schemas {
+            conn.execute_batch(schema).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO flows (app_name, app_path, signature_confirmed, protocol, remote_ip, \
+             remote_port, first_seen, last_seen, bytes_sent, bytes_received, connections) \
+             VALUES ('a.exe', 'c:\\a.exe', 0, 'TCP', '203.0.113.1', 443, 1000, 1000, 1, 1, 1);",
+        )
+        .unwrap();
+        if version >= 2 {
+            conn.execute_batch(
+                "INSERT INTO rules (id, kind, app_path, domain, ip, created) VALUES \
+                 (4, 'app', 'c:\\a.exe', NULL, NULL, 1000), \
+                 (7, 'domain', NULL, 'ads.example', NULL, 2000), \
+                 (9, 'address', 'c:\\a.exe', NULL, '203.0.113.5', 3000); \
+                 INSERT INTO settings (key, value) VALUES ('blocking_paused', 'true');",
+            )
+            .unwrap();
+        }
+        if version >= 4 {
+            conn.execute_batch(
+                "INSERT INTO alerts (key, created, kind, severity, app_name) \
+                 VALUES ('k', 5000, 'tracker', 'info', 'a.exe');",
+            )
+            .unwrap();
+        }
+    }
+
+    fn assert_upgraded(path: &Path, version: usize) {
+        // Opened twice: the upgrade runs once.
+        drop(Store::open(path, &key(5)).unwrap());
+        let mut store = Store::open(path, &key(5)).unwrap();
+        let saved: String = store
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "6", "from version {version}");
+        assert_eq!(store.flow_count().unwrap(), 1);
+        let rules = store.rules().unwrap();
+        if version >= 2 {
+            assert_eq!(
+                rules.iter().map(|r| r.id).collect::<Vec<_>>(),
+                [4, 7, 9],
+                "from version {version}"
+            );
+            assert_eq!(
+                rules[1].target,
+                RuleTarget::Domain {
+                    name: String::from("ads.example"),
+                    app: None
+                }
+            );
+            assert_eq!(rules[2].created, from_unix_ms(3000));
+            assert_eq!(
+                store.setting("blocking_paused").unwrap().as_deref(),
+                Some("true")
+            );
+        }
+        let alerts = store.alerts(UNIX_EPOCH, 10).unwrap();
+        assert_eq!(alerts.len(), usize::from(version >= 4));
+        assert!(alerts.iter().all(|a| a.dropped_reasons == 0));
+        let added = store
+            .add_rule(
+                &RuleTarget::Service {
+                    name: String::from("bits"),
+                },
+                at(1),
+            )
+            .unwrap();
+        assert!(added > 9 || version < 2, "IDs are never used twice");
+    }
+
+    #[test]
+    fn rules_survive_the_upgrade_from_every_version() {
+        let all = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+        for version in 1..=5 {
+            let path = temp_db(&format!("v{version}-to-v6"));
+            old_database(&path, version, &all[..version]);
+            assert_upgraded(&path, version);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_early_v5_build_upgrades() {
+        let path = temp_db("early-v5-to-v6");
+        let early = SCHEMA_V5.replace(",\n    dropped_reasons INTEGER NOT NULL DEFAULT 0", "");
+        assert_ne!(early, SCHEMA_V5);
+        old_database(
+            &path,
+            5,
+            &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, &early],
+        );
+        assert_upgraded(&path, 5);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_upgrade_changes_nothing() {
+        let path = temp_db("v6-fails");
+        let all = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+        old_database(&path, 5, &all);
+        let raw = || {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "key", key(5).sqlcipher_literal())
+                .unwrap();
+            conn
+        };
+        raw()
+            .execute_batch("CREATE TABLE rules_v6 (id INTEGER PRIMARY KEY) STRICT;")
+            .unwrap();
+        assert!(Store::open(&path, &key(5)).is_err());
+        let conn = raw();
+        let (version, rules): (String, i64) = conn
+            .query_row(
+                "SELECT (SELECT value FROM meta WHERE key = 'schema_version'), \
+                 (SELECT COUNT(*) FROM rules)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((version.as_str(), rules), ("5", 3));
+        // Once the cause is gone, it works.
+        conn.execute_batch("DROP TABLE rules_v6;").unwrap();
+        drop(conn);
+        assert_upgraded(&path, 5);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn settings_are_saved() {
         let path = temp_db("settings");
         let mut store = Store::open(&path, &key(8)).unwrap();
@@ -1881,7 +2115,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "5");
+        assert_eq!(version, "6");
         store
             .add_rule(
                 &RuleTarget::App {
@@ -2254,7 +2488,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "5");
+        assert_eq!(version, "6");
         let alerts = store.alerts(UNIX_EPOCH, 10).unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::Tracker);

@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { AppWindow, CirclePause, Globe, MapPin, Play, ShieldCheck } from '@lucide/svelte';
+  import { AppWindow, CirclePause, Cog, Globe, MapPin, Play, ShieldCheck, TriangleAlert } from '@lucide/svelte';
   import { appLabel } from '../lib/format';
+  import { UPDATE_RULE } from '../lib/services';
   import { fileName, store } from '../lib/state.svelte';
   import type { RuleView } from '../lib/types';
 
   const rules = $derived(store.rules?.rules ?? []);
   const paused = $derived(store.rules?.paused ?? false);
-  let busy = $state<number | 'pause' | null>(null);
+  let busy = $state<number | 'pause' | 'update' | null>(null);
+  const updatesBlocked = $derived(rules.some((r) => r.rule.kind === 'service' && r.rule.name === UPDATE_RULE));
 
   function describe(view: RuleView): { icon: typeof Globe; title: string; scope: string; full?: string } {
     const rule = view.rule;
@@ -27,7 +29,15 @@
           scope: rule.app ? `For ${appLabel(fileName(rule.app))}` : 'For every app',
           full: rule.app ?? undefined,
         };
+      case 'service':
+        return { icon: Cog, title: view.label ?? rule.name, scope: 'Windows service · all connections', full: rule.name };
     }
+  }
+
+  async function blockUpdates() {
+    busy = 'update';
+    await store.block({ kind: 'service', name: UPDATE_RULE }, 'Windows Update and its helpers');
+    busy = null;
   }
 
   const since = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
@@ -93,6 +103,9 @@
                   {view.blocked_addresses === 1 ? 'address' : 'addresses'} blocked now
                 </span>
               {/if}
+              {#if view.lifted}
+                <span class="chip chip-warn" title={view.lifted}><TriangleAlert size={13} /> Not applied now</span>
+              {/if}
               <span class="muted since">Since {since.format(new Date(view.created_secs * 1000))}</span>
             </span>
             <button class="btn btn-ghost unblock" type="button" disabled={busy !== null} onclick={() => unblock(view.id)}>
@@ -101,6 +114,13 @@
           </li>
         {/each}
       </ul>
+    {/if}
+    {#if store.rules && !updatesBlocked}
+      <p class="update">
+        <button class="btn btn-ghost" type="button" disabled={busy !== null} onclick={blockUpdates}>
+          <Cog size={16} /> Block Windows Update…
+        </button>
+      </p>
     {/if}
   </section>
 
@@ -168,6 +188,11 @@
   }
   .dim {
     opacity: 0.6;
+  }
+  .update .btn {
+    height: 38px;
+    padding: 0 16px;
+    font-size: 13px;
   }
   .row {
     display: grid;

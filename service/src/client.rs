@@ -172,6 +172,8 @@ pub enum RuleAction {
     List,
     /// `--block-app PATH`
     BlockApp(PathBuf),
+    /// `--block-service NAME`
+    BlockService(String),
     /// `--block-domain NAME [--for PATH]`
     BlockDomain(String, Option<PathBuf>),
     /// `--block-ip IP [--for PATH]`
@@ -203,9 +205,10 @@ fn full_path(path: &Path) -> Result<String, String> {
         .map_err(|_| String::from("the program path is not valid text"))
 }
 
-fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
+/// What a rule command asks the service.
+fn rule_request(action: RuleAction) -> Result<Request, String> {
     let program = |path: Option<PathBuf>| path.as_deref().map(full_path).transpose();
-    let request = match action {
+    Ok(match action {
         RuleAction::List => Request::ListRules {},
         RuleAction::BlockApp(path) => Request::AddRule {
             rule: RuleSpec::App {
@@ -224,10 +227,29 @@ fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
                 app: program(app)?,
             },
         },
+        RuleAction::BlockService(name) => Request::AddRule {
+            rule: RuleSpec::Service { name },
+        },
         RuleAction::Unblock(id) => Request::RemoveRule { id },
         RuleAction::Pause(paused) => Request::SetBlockingPaused { paused },
-    };
+    })
+}
+
+fn run_rules(name: &str, action: RuleAction) -> Result<(), String> {
+    let request = rule_request(action)?;
     let mut client = Client::connect(name).map_err(|problem| explain(&problem))?;
+    // What blocking a service may break is said first; the command line has
+    // no confirmation.
+    if let Request::AddRule {
+        rule: RuleSpec::Service { name },
+    } = &request
+        && let Response::ServicePlan { warnings, .. } =
+            ask(&mut client, &Request::ServicePlan { name: name.clone() })?
+    {
+        for warning in warnings {
+            println!("Warning: {}", display_safe(&warning));
+        }
+    }
     let mut response = ask(&mut client, &request)?;
     if let Response::RuleAdded { id, already } = response {
         if already {
@@ -256,28 +278,46 @@ fn print_rules(rules: &[RuleView], paused: bool) {
     }
     println!("{:>5}  {:<8} {:<40} FOR", "ID", "KIND", "BLOCKS");
     for rule in rules {
-        let for_app = |app: &Option<String>| {
-            app.as_deref()
-                .map_or_else(|| String::from("every app"), display_safe)
-        };
-        let (kind, blocks, app) = match &rule.rule {
-            RuleSpec::App { path } => ("app", String::from("all connections"), display_safe(path)),
-            RuleSpec::Domain { name, app } => (
-                "domain",
-                format!(
-                    "{} ({} addresses now)",
-                    display_safe(name),
-                    rule.blocked_addresses
-                ),
-                for_app(app),
-            ),
-            RuleSpec::Address { ip, app } => ("address", ip.to_string(), for_app(app)),
-        };
+        let (kind, blocks, app) = rule_columns(rule);
         println!(
             "{:>5}  {kind:<8} {:<40} {app}",
             rule.id,
             truncate(&blocks, 40)
         );
+    }
+}
+
+/// A rule's KIND, BLOCKS and FOR columns.
+fn rule_columns(rule: &RuleView) -> (&'static str, String, String) {
+    let for_app = |app: &Option<String>| {
+        app.as_deref()
+            .map_or_else(|| String::from("every app"), display_safe)
+    };
+    match &rule.rule {
+        RuleSpec::App { path } => ("app", String::from("all connections"), display_safe(path)),
+        RuleSpec::Domain { name, app } => (
+            "domain",
+            format!(
+                "{} ({} addresses now)",
+                display_safe(name),
+                rule.blocked_addresses
+            ),
+            for_app(app),
+        ),
+        RuleSpec::Address { ip, app } => ("address", ip.to_string(), for_app(app)),
+        RuleSpec::Service { name } => (
+            "service",
+            format!(
+                "{}{}",
+                display_safe(rule.label.as_deref().unwrap_or(name)),
+                if rule.lifted.is_some() {
+                    " (not applied)"
+                } else {
+                    ""
+                }
+            ),
+            String::from("every app"),
+        ),
     }
 }
 
@@ -351,14 +391,14 @@ fn print_flows(flows: &[FlowView]) {
     }
     println!("\nTop flows now:");
     println!(
-        "{:>6}  {:<20} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
+        "{:>6}  {:<32} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
         "PID", "APP", "PUBLISHER", "PROTO", "DOMAIN", "OWNER", "CC", "REMOTE", "SENT", "RECEIVED"
     );
     for flow in flows {
         println!(
-            "{:>6}  {:<20} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
+            "{:>6}  {:<32} {:<22} {:<5} {:<30} {:<26} {:<2} {:<40} {:>10} {:>10}",
             flow.pid,
-            truncate(&flow.app, 20),
+            app_text(flow),
             publisher_text(flow),
             truncate(&flow.protocol, 5),
             domain_text(flow),
@@ -369,6 +409,17 @@ fn print_flows(flows: &[FlowView]) {
             format_bytes(flow.bytes_received)
         );
     }
+}
+
+/// APP column: svchost also says which Windows service it is.
+fn app_text(flow: &FlowView) -> String {
+    let text = match flow.services.as_slice() {
+        _ if !flow.is_svchost => flow.app.clone(),
+        [] => format!("{} (Windows service)", flow.app),
+        [one] => format!("{} ({})", flow.app, one.name),
+        many => format!("{} ({} services)", flow.app, many.len()),
+    };
+    truncate(&text, 32)
 }
 
 /// PUBLISHER column: `?` at the end if not confirmed as the running file.
@@ -413,6 +464,63 @@ mod tests {
     }
 
     #[test]
+    fn service_rules_are_asked_for_and_listed() {
+        let name = String::from("@windows-update");
+        assert_eq!(
+            rule_request(RuleAction::BlockService(name.clone())).unwrap(),
+            Request::AddRule {
+                rule: RuleSpec::Service { name: name.clone() }
+            }
+        );
+        let mut rule = RuleView {
+            id: 4,
+            rule: RuleSpec::Service { name },
+            created_secs: 0,
+            blocked_addresses: 0,
+            label: Some(String::from("Windows Update and its helpers")),
+            lifted: None,
+        };
+        assert_eq!(
+            rule_columns(&rule),
+            (
+                "service",
+                String::from("Windows Update and its helpers"),
+                String::from("every app")
+            )
+        );
+        rule.lifted = Some(String::from("why"));
+        assert_eq!(
+            rule_columns(&rule).1,
+            "Windows Update and its helpers (not applied)"
+        );
+        rule.label = None;
+        rule.lifted = None;
+        assert_eq!(rule_columns(&rule).1, "@windows-update");
+    }
+
+    #[test]
+    fn service_names_show_after_the_app() {
+        let name = |name: &str| whereabouts_ipc::ServiceName {
+            key: name.to_lowercase(),
+            name: name.to_owned(),
+        };
+        let mut flow = FlowView {
+            app: String::from("svchost.exe"),
+            is_svchost: true,
+            ..FlowView::default()
+        };
+        assert_eq!(app_text(&flow), "svchost.exe (Windows service)");
+        flow.services = vec![name("Windows Update")];
+        assert_eq!(app_text(&flow), "svchost.exe (Windows Update)");
+        flow.services = ["A", "B", "C", "D", "E"].map(name).to_vec();
+        assert_eq!(app_text(&flow), "svchost.exe (5 services)");
+        flow.app = String::from("curl.exe");
+        flow.is_svchost = false;
+        flow.services.clear();
+        assert_eq!(app_text(&flow), "curl.exe");
+    }
+
+    #[test]
     fn trust_markers_survive_shortening() {
         let mut flow = FlowView {
             pid: 1,
@@ -431,6 +539,8 @@ mod tests {
             bytes_received: 0,
             active: true,
             web_content: false,
+            is_svchost: false,
+            services: Vec::new(),
         };
         let publisher = publisher_text(&flow);
         assert!(publisher.ends_with("…?"), "{publisher}");

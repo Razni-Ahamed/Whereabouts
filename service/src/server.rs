@@ -385,6 +385,25 @@ fn serve(
     }
 }
 
+/// What blocking a Windows service would do, for the confirmation.
+fn service_plan(name: &str) -> Response {
+    use crate::service_rules::{Windows, plan};
+    match plan(name, &Windows) {
+        Ok(plan) => Response::ServicePlan {
+            title: plan.title,
+            services: plan.services.into_iter().chain(plan.also).collect(),
+            warnings: plan.warnings,
+            refused: None,
+        },
+        Err(refused) => Response::ServicePlan {
+            title: String::new(),
+            services: Vec::new(),
+            warnings: Vec::new(),
+            refused: Some(refused),
+        },
+    }
+}
+
 fn hello() -> Response {
     Response::Hello {
         protocol: PROTOCOL_VERSION,
@@ -414,6 +433,7 @@ fn changes_something(request: &Request) -> bool {
         | Request::SetGoesAnywhere { .. } => true,
         Request::Hello { .. }
         | Request::Status {}
+        | Request::ServicePlan { .. }
         | Request::CheckListsNow {}
         | Request::LiveFlows { .. }
         | Request::History { .. }
@@ -495,6 +515,7 @@ fn answer(
             set_save_history(state, save, delete_saved)
         }
         Request::ListRules {} => rules(state, crate::blocking::RuleCommand::List),
+        Request::ServicePlan { name } => service_plan(&name),
         Request::AddRule { rule } => rules(state, crate::blocking::RuleCommand::Add(rule)),
         Request::RemoveRule { id } => rules(state, crate::blocking::RuleCommand::Remove(id)),
         Request::SetBlockingPaused { paused } => {
@@ -864,6 +885,8 @@ mod tests {
             bytes_received: 1000,
             active: true,
             web_content: false,
+            is_svchost: false,
+            services: Vec::new(),
         }
     }
 
@@ -900,6 +923,33 @@ mod tests {
     }
 
     #[test]
+    fn anyone_allowed_may_ask_what_a_service_block_would_do() {
+        let state = shared(1);
+        let mut store = None;
+        let tool = Client::Tool { elevated: false };
+        let mut ask = |name: &str| {
+            let name = name.to_owned();
+            match answer(Request::ServicePlan { name }, &state, &mut store, tool) {
+                Response::ServicePlan {
+                    title,
+                    refused,
+                    services,
+                    ..
+                } => (title, refused, services),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (title, refused, services) = ask("Dnscache");
+        assert!(title.is_empty() && services.is_empty());
+        assert!(refused.unwrap().contains("never blocks"));
+        let (_, refused, _) = ask("Whereabouts-NoSuchService");
+        assert!(refused.unwrap().contains("no Windows service"));
+        let (_, refused, _) = ask(&"x".repeat(257));
+        assert!(refused.unwrap().contains("no Windows service"));
+        assert!(ask(&"ä".repeat(300)).1.is_some());
+    }
+
+    #[test]
     fn an_ordinary_command_line_may_read_but_not_change() {
         let state = shared(1);
         let (sender, commands) = mpsc::channel();
@@ -926,6 +976,11 @@ mod tests {
             Request::SetSaveHistory {
                 save: false,
                 delete_saved: true,
+            },
+            Request::AddRule {
+                rule: whereabouts_ipc::RuleSpec::Service {
+                    name: String::from("wuauserv"),
+                },
             },
         ] {
             let refused = answer(request, &state, &mut store, tool);

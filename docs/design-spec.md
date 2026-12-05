@@ -162,7 +162,7 @@ How it is implemented (`win-capture::identity`, verified on Windows 11, 2026-11-
 | Someone who can write to an app's folder could swap its file after it was checked, or between the hash and the signature check. | Each check opens the file once with sharing that blocks writes, renames and deletes, and does everything through that handle. Every process instance is checked on its own and its result is stored with it, not looked up by path. File IDs and timestamps are not trusted: they can be set back by a program with write access. |
 
 Known hard cases (documented, handled best-effort):
-- **`svchost.exe`** hosts many Windows services in one process. Where possible we resolve the owning service name; otherwise we show “Windows service host”.
+- **`svchost.exe`** runs Windows services, often several in one process. Windows' list of running services says which ones run in each svchost process, so a connection shows its service (“Windows Update”), or “One of 5: …” when the process has several, or “Windows service” when Windows couldn't tell; nothing is guessed. Only the real `System32\svchost.exe` gets names. The list is read when a svchost process has no name yet (at most every 5 s) and every 60 s; names are shown live, not saved. All of svchost shares one behaviour profile.
 - **Short-lived processes** may exit before we look them up; we cache process info at process-start time (ETW process events).
 - **Code injection** (malware running inside a trusted process) will be attributed to the host process. This is a stated limitation.
 
@@ -236,6 +236,21 @@ Implementation notes (v0.2, N1 blocking core, 2026-11-17):
 | Filter keys are **derived from the rule** (SHA-256 of scope, rule and layer) | Blocking twice is harmless; unblocking needs no stored IDs. Paths are canonicalised and compared without case, as Windows does. |
 | Each filter carries its rule as JSON in its provider data | The list of blocks can be read from WFP itself, even without the database. |
 | Tests use a **separate WFP provider and sublayer** and a copy of curl | A failing test can never block real programs or delete real rules. Live-tested 2026-11-17: block/unblock a program, per-program address blocks, guard refusals. |
+
+Implementation notes (blocking Windows services, 2026-12-02; design: `docs/superpowers/specs/2026-12-02-windows-services-design.md`):
+
+| Decision | Reason |
+|---|---|
+| A service block matches **svchost's path and the service's own security ID** (`S-1-5-80-…`, `FWPM_CONDITION_ALE_USER_ID`), at the same four layers as an app block, leaving loopback alone | It follows the service, not a process number, so it holds after a restart. Windows Firewall limits rules to services the same way. Live-tested on GitHub's machine: Windows Time was cut off, everything else stayed online. |
+| Service blocks live in a **second sublayer** | Our "never block svchost" allows have the highest weight in the first; a block in any sublayer stands even if another allows. |
+| A connection a service makes **on behalf of someone else** may not be blocked | Its token then isn't the service's. Measured: a blocked BITS still downloaded for the user who asked. Every confirmation says so. |
+| **Never blocked:** name lookup and network, joining networks, VPN, firewall and security, and core Windows services (`NEEDED_SERVICES` in `guard.rs`). **Warned about:** update, time, Microsoft account, licence and Remote Desktop services | The user chose to allow blocking Windows Update with a warning. |
+| Refused when a needed service **shares the process**, or can: both are of one svchost group and neither has a process of its own (`SvcHostSplitDisable`, or too little memory), whether they run or not. Also refused: no ID, a per-user service, not in svchost, a name with hidden characters | The block is on the whole process. Per-user services' running copies have no ID, though their template may. Windows stops reading a name at a zero character, so a hidden one could name a needed service past the checks. |
+| With each new list of services (within 5 s of a new svchost process, else every 60 s) the rules are **checked again**: an unsafe one is lifted, shown as "Not applied now" with the reason, and returns when safe. The same checks run at start-up and on resuming, before anything is blocked; what failed is tried again each time | Windows can move services between processes. |
+| `@windows-update` is **one rule** for `wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `BITS` and `DoSvc`, all or nothing; a service not on the computer is skipped | They share the work of updating. No text may say it stops all updates: that is not tested. |
+| If Windows' list of services or a service's settings can't be read, existing service blocks stay, none are added, and the rule says so until it can | Whether a new one would be safe is not known. |
+| `ServicePlan` (reading, open to every allowed client) says what a block would do, for the confirmation; `AddRule` checks everything again | What a dialog showed is never trusted. |
+| Rules are in schema v6 (`service` column); rule IDs are kept | SQLite can't change a table's checks, so the rules move to a new table in one transaction. |
 
 Implementation notes (v0.2, N2 saved rules and block commands, 2026-11-17):
 

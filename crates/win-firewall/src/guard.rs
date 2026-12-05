@@ -72,6 +72,79 @@ pub fn check_program(path: &Path, system_root: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Windows services that keep a computer online or safe: name lookups and
+/// the network, joining networks, VPN, the firewall and security, and the
+/// core of Windows.
+pub const NEEDED_SERVICES: [&str; 34] = [
+    "dnscache",
+    "dhcp",
+    "nsi",
+    "nlasvc",
+    "netprofm",
+    "iphlpsvc",
+    "winhttpautoproxysvc",
+    "wcmsvc",
+    "wlansvc",
+    "wwansvc",
+    "dot3svc",
+    "eaphost",
+    "rasman",
+    "sstpsvc",
+    "ncasvc",
+    "ikeext",
+    "policyagent",
+    "bfe",
+    "mpssvc",
+    "windefend",
+    "wscsvc",
+    "cryptsvc",
+    "rpcss",
+    "rpceptmapper",
+    "dcomlaunch",
+    "lsm",
+    "plugplay",
+    "power",
+    "brokerinfrastructure",
+    "systemeventsbroker",
+    "eventlog",
+    "profsvc",
+    "schedule",
+    "gpsvc",
+];
+
+/// Refuses Windows services that must never be blocked.
+pub fn check_service(key: &str) -> Result<(), Refusal> {
+    if NEEDED_SERVICES.contains(&key.to_lowercase().as_str()) {
+        return Err(Refusal(format!(
+            "Windows needs the service {key} to stay online and safe, so Whereabouts never \
+             blocks it"
+        )));
+    }
+    Ok(())
+}
+
+/// What may go wrong when the Windows service `key` is blocked, if anything
+/// people should know first.
+pub fn service_warning(key: &str) -> Option<&'static str> {
+    match key.to_lowercase().as_str() {
+        // Measured on 2026-12-02 (tests/live_service.rs).
+        "bits" => Some(
+            "BITS downloads on behalf of programs and people, and those downloads still get \
+             through. Windows may stop getting security updates.",
+        ),
+        "wuauserv" | "usosvc" | "waasmedicsvc" | "dosvc" => Some(
+            "Windows may stop getting security updates. These services hand work to each \
+             other, so some updates may still get through.",
+        ),
+        "w32time" => Some("Your clock may drift, which can break secure websites."),
+        "wlidsvc" | "tokenbroker" | "licensemanager" => {
+            Some("Microsoft account sign-in, Store apps or licences may stop working.")
+        }
+        "termservice" => Some("Remote Desktop to this computer may stop working."),
+        _ => None,
+    }
+}
+
 /// Refuses addresses the network depends on. `dns_servers` are the DNS
 /// servers this computer is configured to use.
 pub fn check_address(ip: IpAddr, dns_servers: &[IpAddr]) -> Result<(), Refusal> {
@@ -125,6 +198,90 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     const ROOT: &str = r"C:\Windows";
+
+    /// The spec's "never" table (§6).
+    const NEVER: [&str; 30] = [
+        "Dnscache",
+        "Dhcp",
+        "nsi",
+        "NlaSvc",
+        "netprofm",
+        "iphlpsvc",
+        "WinHttpAutoProxySvc",
+        "WlanSvc",
+        "WwanSvc",
+        "dot3svc",
+        "EapHost",
+        "RasMan",
+        "IKEEXT",
+        "PolicyAgent",
+        "BFE",
+        "mpssvc",
+        "WinDefend",
+        "wscsvc",
+        "CryptSvc",
+        "RpcSs",
+        "RpcEptMapper",
+        "DcomLaunch",
+        "LSM",
+        "PlugPlay",
+        "Power",
+        "BrokerInfrastructure",
+        "SystemEventsBroker",
+        "EventLog",
+        "ProfSvc",
+        "Schedule",
+    ];
+
+    #[test]
+    fn every_never_block_service_is_refused() {
+        for key in NEVER
+            .into_iter()
+            .chain(["gpsvc", "SstpSvc", "NcaSvc", "Wcmsvc"])
+        {
+            for spelling in [key.to_owned(), key.to_lowercase(), key.to_uppercase()] {
+                assert!(check_service(&spelling).is_err(), "{spelling}");
+            }
+        }
+        for key in ["wuauserv", "DiagTrack", "Dnscache2", "", "WpnService"] {
+            assert!(check_service(key).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn every_warned_service_warns() {
+        let warned = |keys: &[&str], part: &str| {
+            for key in keys {
+                for spelling in [(*key).to_owned(), key.to_uppercase()] {
+                    let text = service_warning(&spelling).unwrap_or_default();
+                    assert!(text.contains(part), "{spelling}: {text}");
+                }
+                assert!(
+                    check_service(key).is_ok(),
+                    "{key} is warned about, not refused"
+                );
+            }
+        };
+        warned(
+            &["wuauserv", "UsoSvc", "WaaSMedicSvc", "BITS", "DoSvc"],
+            "security updates",
+        );
+        warned(&["W32Time"], "clock may drift");
+        warned(&["wlidsvc", "TokenBroker", "LicenseManager"], "sign-in");
+        warned(&["TermService"], "Remote Desktop");
+        // Measured: a blocked BITS still downloads for the user who asked.
+        warned(&["BITS"], "still get through");
+        assert_ne!(service_warning("BITS"), service_warning("wuauserv"));
+        assert_eq!(service_warning("DiagTrack"), None);
+    }
+
+    #[test]
+    fn warnings_never_promise_too_much() {
+        for key in ["wuauserv", "BITS", "W32Time", "wlidsvc", "TermService"] {
+            let text = service_warning(key).unwrap().to_lowercase();
+            assert!(!text.contains("all updates"), "{text}");
+        }
+    }
 
     #[test]
     fn core_windows_programs_are_refused() {

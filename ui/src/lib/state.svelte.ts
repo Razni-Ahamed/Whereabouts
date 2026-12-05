@@ -18,6 +18,7 @@ import {
   setBlockingPaused,
   setSettings,
 } from './api';
+import { newlyLifted } from './services';
 import type {
   AlertView,
   AppSettings,
@@ -177,7 +178,10 @@ class Store {
 
   async refreshRules(): Promise<void> {
     const result = await rules();
-    if (result.ok) this.rules = result.value;
+    if (!result.ok) return;
+    const lifted = newlyLifted(this.rules?.rules ?? [], result.value.rules);
+    this.rules = result.value;
+    if (lifted.length) this.showNote({ text: lifted.join(' '), tone: 'bad' });
   }
 
   showNote(note: Note | null): void {

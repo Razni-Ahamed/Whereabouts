@@ -36,6 +36,12 @@ export interface ListsView {
 
 export type DomainTrust = 'verified' | 'app_reported' | 'guessed';
 
+/** A Windows service: its key (`wuauserv`) and its name ("Windows Update"). */
+export interface ServiceName {
+  key: string;
+  name: string;
+}
+
 export interface FlowView {
   pid: number;
   app: string;
@@ -56,6 +62,10 @@ export interface FlowView {
   active: boolean;
   /** Made by the app's web content (its WebView2); app, path and publisher are the app's. */
   web_content?: boolean;
+  /** Made by Windows' own svchost, which runs other Windows services. */
+  is_svchost?: boolean;
+  /** For svchost: the services in its process; empty when Windows couldn't tell. */
+  services?: ServiceName[];
 }
 
 /** Saved totals for one program file (told apart by its path). */
@@ -82,7 +92,8 @@ export interface Problem {
 export type RuleSpec =
   | { kind: 'app'; path: string }
   | { kind: 'domain'; name: string; app: string | null }
-  | { kind: 'address'; ip: string; app: string | null };
+  | { kind: 'address'; ip: string; app: string | null }
+  | { kind: 'service'; name: string };
 
 export interface RuleView {
   id: number;
@@ -91,6 +102,10 @@ export interface RuleView {
   created_secs: number;
   /** For a domain rule: how many of its addresses are blocked now. */
   blocked_addresses: number;
+  /** For a service rule: the service's name for people. */
+  label?: string | null;
+  /** Why the rule is not (fully) applied now. */
+  lifted?: string | null;
 }
 
 /** A rule the service saved, or already had (then nothing new was blocked). */
