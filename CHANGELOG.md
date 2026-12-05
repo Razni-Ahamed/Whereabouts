@@ -4,6 +4,10 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+See the Windows service behind svchost, and block one. Details in the [release notes](docs/releases/v0.5.0.md).
+
 ### Added
 
 - **The Windows service behind svchost.** Much of Windows' own traffic goes out through one program, `svchost`, which runs other Windows services. Each of its connections now says which service made it ("Windows Update", "DNS Client"), in the app, its search and `--status`. If several services share a process, it lists them; if Windows can't tell, it says "Windows service".
@@ -16,6 +20,7 @@ All notable changes to Whereabouts are recorded here. The format follows [Keep a
 ### Security
 
 - `curve25519-dalek` updated to 5.1.0 (RUSTSEC-2026-0620); it is used to check the signatures of list updates.
+- `pin-project-lite` updated to 0.2.19: 0.2.17 was withdrawn by its authors.
 
 ## [0.4.1] - 2026-11-29
 
@@ -191,7 +196,8 @@ First release: a developer preview for Windows 10 (22H2) and 11, 64-bit.
 - `core`: connection metadata model, robust statistics (median, MAD, robust z-score) and domain entropy.
 - CI on Windows: formatting, Clippy, tests, and licence/advisory checks with `cargo-deny`.
 
-[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Razni-Ahamed/Whereabouts/compare/v0.2.1...v0.3.0
