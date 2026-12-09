@@ -63,7 +63,7 @@ tauri-plugin-notification = "2.4.0"
 tauri-plugin-single-instance = "2.4.5"
 # HTTPS downloads of list updates, using Windows' own TLS and certificate store.
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
-windows = "0.62"
+windows = "0.101"
 windows-service = "0.8.1"
 
 [workspace.lints.rust]
